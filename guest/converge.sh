@@ -228,10 +228,20 @@ fi
 if command -v docker >/dev/null 2>&1; then
   apt_get install -y -qq docker-ce-rootless-extras docker-compose-plugin uidmap dbus-user-session slirp4netns \
     || warn "rootless Docker packages failed to install"
-  # Ubuntu restricts unprivileged user namespaces through AppArmor; rootlesskit
-  # needs one. This is Docker's documented profile for the packaged binary.
-  if [ -x /usr/bin/rootlesskit ] && [ -d /etc/apparmor.d ]; then
-    cat > /etc/apparmor.d/usr.bin.rootlesskit <<'AA'
+  # Ubuntu restricts unprivileged user namespaces through AppArmor, and
+  # rootlesskit needs one. Ubuntu's apparmor package ships a 'rootlesskit'
+  # profile for /usr/bin/rootlesskit that allows it; a second profile for the
+  # same path clashes with it and rootlesskit is refused. So add Docker's
+  # documented profile only where Ubuntu has none, and remove ours otherwise.
+  CB_AA=/etc/apparmor.d/usr.bin.rootlesskit
+  if [ -f /etc/apparmor.d/rootlesskit ]; then
+    if [ -f "$CB_AA" ] && grep -q 'Managed by claudebox' "$CB_AA"; then
+      apparmor_parser -R "$CB_AA" >/dev/null 2>&1 || true
+      rm -f "$CB_AA"
+      apparmor_parser -r /etc/apparmor.d/rootlesskit >/dev/null 2>&1 || warn "could not reload Ubuntu's rootlesskit AppArmor profile"
+    fi
+  elif [ -x /usr/bin/rootlesskit ] && [ -d /etc/apparmor.d ]; then
+    cat > "$CB_AA" <<'AA'
 # Managed by claudebox: let rootless Docker create its user namespace.
 abi <abi/4.0>,
 include <tunables/global>
@@ -242,7 +252,7 @@ include <tunables/global>
   include if exists <local/usr.bin.rootlesskit>
 }
 AA
-    apparmor_parser -r /etc/apparmor.d/usr.bin.rootlesskit 2>/dev/null || warn "could not load the rootlesskit AppArmor profile"
+    apparmor_parser -r "$CB_AA" 2>/dev/null || warn "could not load the rootlesskit AppArmor profile"
   fi
   # Switch the system-wide daemon off first (Docker's setup tool expects it),
   # unless it holds containers.
