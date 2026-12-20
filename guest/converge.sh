@@ -411,11 +411,12 @@ touch /root/.bashrc
 # Strip any prior managed block (and the legacy un-marked block from agentic.sh).
 sed -i "/$BEGIN/,/$END/d" /root/.bashrc
 sed -i '/# ── Claude Code Container ──/,/^cd \/project 2>\/dev\/null/d' /root/.bashrc
-cat >> /root/.bashrc <<BASHRC
-$BEGIN
+{
+echo "$BEGIN"
+cat <<'BASHRC'
 export EDITOR=nano
 export LANG=en_US.UTF-8
-export PATH="\$HOME/.local/bin:\$HOME/.claude/bin:\$HOME/.cargo/bin:/usr/local/go/bin:\$PATH"
+export PATH="$HOME/.local/bin:$HOME/.claude/bin:$HOME/.cargo/bin:/usr/local/go/bin:$PATH"
 alias ll="ls -lah --color=auto"
 alias cls="clear"
 alias ..="cd .."
@@ -424,9 +425,33 @@ alias gs="git status"
 alias gl="git log --oneline -20"
 alias dc="docker compose"
 alias dps="docker ps --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'"
+# Serial console (the VM's console in Proxmox): getty says TERM=vt220 and the
+# kernel can't know the window size, so lines wrap at 80 columns and colour is
+# off. The Proxmox console is xterm.js: ask the terminal its size instead.
+# Run `fixsize` after resizing the console window.
+fixsize() {
+  local IFS='[;' esc rows cols
+  printf '\0337\033[999;999H\033[6n\0338' > /dev/tty
+  read -rs -d R -t 1 esc rows cols < /dev/tty || return 0
+  [[ "$rows" =~ ^[0-9]+$ && "$cols" =~ ^[0-9]+$ ]] && stty rows "$rows" cols "$cols"
+}
+case "$(tty 2>/dev/null)" in
+  /dev/ttyS*) export TERM=xterm-256color; fixsize ;;
+esac
+# A clear prompt: red user@host for root, blue working directory.
+PS1='\[\033[1;31m\]\u@\h\[\033[0m\]:\[\033[1;34m\]\w\[\033[0m\]\$ '
 cd /project 2>/dev/null || true
-$END
 BASHRC
+echo "$END"
+} >> /root/.bashrc
+
+# Keep kernel messages off the console (where they land on top of the
+# prompt): errors and worse only. Everything still goes to the journal.
+cat > /etc/sysctl.d/90-claudebox-console.conf <<'SYSCTL'
+# Managed by claudebox.
+kernel.printk = 3 4 1 3
+SYSCTL
+sysctl -q -p /etc/sysctl.d/90-claudebox-console.conf 2>/dev/null || true
 
 # ── Git defaults (idempotent) ───────────────────────────────────────────────
 git config --global init.defaultBranch main
