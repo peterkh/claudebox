@@ -754,7 +754,7 @@ edit_field() {
     tskey)
       v=$(tui input "Tailscale auth key (optional). Make a one-off, non-reusable key in the Tailscale admin console; it is used once and destroyed. Leave empty to run 'tailscale up' in the box yourself." "" secret) && VM_TSKEY=$v ;;
     rc)
-      if tui_yesno "Turn on Remote Control? Anyone signed in to your Claude account can then drive this box as root from the Claude app. It starts once you run 'claude auth login' in the box." "$VM_RC"; then VM_RC=y; else VM_RC=n; fi ;;
+      if tui_yesno "Turn on Remote Control? Anyone signed in to your Claude account can then drive this box (as its unprivileged claude user) from the Claude app. It starts once you run 'claude auth login' in the box." "$VM_RC"; then VM_RC=y; else VM_RC=n; fi ;;
   esac
   return 0
 }
@@ -1000,11 +1000,12 @@ write_notes() {
   notes=$(cat <<'EOF'
 # 🤖 claudebox (Claude Code VM)
 
-**SSH (key only):** `ssh root@__IP__`, or over Tailscale: `ssh root@__HOST__`
-**Console:** Proxmox console or `qm terminal __ID__` (root password)
+**SSH (key only, as claude):** `ssh claude@__IP__`, or over Tailscale: `ssh claude@__HOST__`
+**Root:** Proxmox console or `qm terminal __ID__` only (root password); no root SSH
 
 ## Phone (Remote Control)
-In the box: `claude auth login`, then `systemctl enable --now claude-remote-control`.
+As claude: `claude auth login`, then `systemctl start claude-remote-control`
+(if it was not enabled at install: as root on the console, `systemctl enable --now claude-remote-control`).
 Open the Claude app: the session is named `__HOST__`. Renew the login monthly.
 
 ## Update & health
@@ -1039,14 +1040,14 @@ print_summary() {
   echo -e "  ${BOLD}Resources:${NC} ${VM_CORES} CPU / $(( VM_RAM / 1024 )) GB RAM / ${VM_DISK} GB disk"
   echo ""
   echo -e "  ${BOLD}Next:${NC}"
-  echo -e "    1. SSH in:            ${CYAN}ssh root@${VM_ADDR:-<vm-ip>}${NC}"
+  echo -e "    1. SSH in:            ${CYAN}ssh claude@${VM_ADDR:-<vm-ip>}${NC}  (root has no SSH; it has the console)"
   echo -e "    2. Log in to Claude:  ${CYAN}claude auth login${NC}"
   if [[ "$VM_RC" == y ]]; then
     echo -e "    3. Start Remote Control: ${CYAN}systemctl start claude-remote-control${NC}, then open the Claude app"
   else
-    echo -e "    3. For your phone:    ${CYAN}systemctl enable --now claude-remote-control${NC}"
+    echo -e "    3. For your phone:    ${CYAN}systemctl enable --now claude-remote-control${NC} (as root, on the console)"
   fi
-  [[ -n "$VM_TSKEY" ]] || echo -e "    4. Remote SSH:        ${CYAN}tailscale up${NC} (once)"
+  [[ -n "$VM_TSKEY" ]] || echo -e "    4. Remote SSH:        ${CYAN}tailscale up${NC} (once, as root, on the console)"
   echo ""
   echo -e "  ${BOLD}Updates:${NC} nightly from ${BRANCH}. Now: ${CYAN}claudebox-update${NC}   Health: ${CYAN}claudebox-doctor${NC}"
   echo ""

@@ -1,7 +1,7 @@
 [Unit]
 Description=Claude Code Remote Control, session named after this host (tmux -L claude-rc)
-After=network-online.target
-Wants=network-online.target
+After=network-online.target user@@CB_UID@.service
+Wants=network-online.target user@@CB_UID@.service
 # Give up after 10 failed starts in 30 min (e.g. another `claude remote-control`
 # already serves /project) instead of retrying forever; the nightly update retries.
 StartLimitIntervalSec=1800
@@ -9,20 +9,28 @@ StartLimitBurst=10
 
 [Service]
 Type=forking
-User=root
-Environment=HOME=/root
-# Go and Rust live outside the default PATH (only root's interactive .bashrc adds
-# them), so set it here: sessions started from the Claude app can run go/cargo.
-Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin:/root/.cargo/bin:/usr/local/go/bin
+# Never root: the unprivileged claude user (no sudo, no docker group).
+User=claude
+Group=claude
+Environment=HOME=/home/claude USER=claude LOGNAME=claude SHELL=/bin/bash
+# Its toolchains live outside the default PATH, so set it here: sessions
+# started from the Claude app can run go/cargo. @CB_UID@ is filled in by
+# converge: the user's runtime dir, where its rootless Docker listens.
+Environment=PATH=/home/claude/.local/bin:/home/claude/.cargo/bin:/home/claude/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=XDG_RUNTIME_DIR=/run/user/@CB_UID@ DOCKER_HOST=unix:///run/user/@CB_UID@/docker.sock
+# Belt and braces: no privilege gain through setuid binaries, and /usr, /boot,
+# /etc read-only for it even if a file there were writable.
+NoNewPrivileges=yes
+ProtectSystem=full
 WorkingDirectory=/project
 # Remote Control needs a FULL claude.ai login (`claude auth login`). A long-lived
 # token from `claude setup-token` is inference-only and is refused, so until a
 # full login exists this unit is skipped (not failed, no restart loop). It does
 # NOT read /etc/claudebox/claude-token.env: that token is for your own `claude -p` apps.
-ExecCondition=/bin/sh -c '/root/.local/bin/claude auth status 2>/dev/null | grep -q "authMethod.: .claude.ai"'
+ExecCondition=/bin/sh -c '/home/claude/.local/bin/claude auth status 2>/dev/null | grep -q "authMethod.: .claude.ai"'
 # A private tmux socket, so this never joins (or is killed with) another tmux
-# server on the box. Watch it with: tmux -L claude-rc attach   (detach: Ctrl-b d)
-ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s claude-rc -x 200 -y 50 -c /project /root/.local/bin/claude remote-control --name %H
+# server on the box. Watch it, as claude: tmux -L claude-rc attach   (detach: Ctrl-b d)
+ExecStart=/usr/bin/tmux -L claude-rc new-session -d -s claude-rc -x 200 -y 50 -c /project /home/claude/.local/bin/claude remote-control --name %H
 ExecStop=/usr/bin/tmux -L claude-rc kill-server
 Restart=always
 RestartSec=15

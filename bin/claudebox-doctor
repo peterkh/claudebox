@@ -9,14 +9,27 @@ check() { if eval "$2" >/dev/null 2>&1; then echo "  OK   $1"; else echo "  FAIL
 note()  { if eval "$2" >/dev/null 2>&1; then echo "  OK   $1"; else echo "  WARN $1"; fi; }
 
 echo "$LOG_TAG $(date '+%Y-%m-%d %H:%M:%S %Z')"
-check "claude binary present"       "command -v claude"
-check "claude reports a version"    "claude --version"
-check "settings.json is valid JSON" "python3 -m json.tool /root/.claude/settings.json"
+# shellcheck source=guest/claude-user.sh
+. /usr/local/lib/claudebox/claude-user.sh 2>/dev/null || { echo "  FAIL claudebox helper missing (/usr/local/lib/claudebox/claude-user.sh): run claudebox-update"; exit 1; }
+CLAUDE_REAL="$CB_HOME/.local/bin/claude"
+SETTINGS="$CB_HOME/.claude/settings.json"
+
+# Claude Code runs as the unprivileged claude user, which must stay unprivileged.
+check "claude user exists"          "id $CB_USER"
+check "claude user has no sudo, docker or admin group" "! id -nG $CB_USER | tr ' ' '\n' | grep -qxE 'sudo|admin|wheel|docker|lxd'"
+if command -v sudo >/dev/null 2>&1; then
+  check "claude user cannot sudo"   "sudo -l -U $CB_USER 2>/dev/null | grep -q 'not allowed'"
+fi
+check "no Claude Code running as root" "! pgrep -u root -x claude"
+check "/project belongs to claude"  "[ \"\$(stat -c %U /project)\" = $CB_USER ]"
+check "claude binary present"       "test -x $CLAUDE_REAL"
+check "claude reports a version"    "as_claude $CLAUDE_REAL --version"
+check "settings.json is valid JSON" "python3 -m json.tool $SETTINGS"
 # Login: ask Claude Code itself. A credentials file on disk proves nothing (an
 # expired login leaves one behind). A full claude.ai login is what Remote
 # Control needs and it expires (about a month). A long-lived token in
 # /etc/claudebox/claude-token.env serves only your own `claude -p` apps.
-AUTH_LINE="$(cd /project 2>/dev/null || cd /; env -u CLAUDE_CODE_OAUTH_TOKEN claude auth status 2>/dev/null | python3 -c '
+AUTH_LINE="$(as_claude "$CLAUDE_REAL" auth status 2>/dev/null | python3 -c '
 import json, sys, datetime
 try:
     d = json.load(sys.stdin)
@@ -47,9 +60,10 @@ case "$AUTH_LINE" in
   *) echo "  WARN could not read the Claude login state" ;;
 esac
 # A token set in settings.json "env" overrides every login, Remote Control's included.
-if grep -q CLAUDE_CODE_OAUTH_TOKEN /root/.claude/settings.json 2>/dev/null; then
+if grep -q CLAUDE_CODE_OAUTH_TOKEN "$SETTINGS" 2>/dev/null; then
   echo "  WARN CLAUDE_CODE_OAUTH_TOKEN is set in settings.json: it overrides the claude.ai login and blocks Remote Control (move it to $TOKEN_FILE)"
 fi
+check "Remote Control unit runs as claude" "[ \"\$(systemctl show -p User --value claude-remote-control)\" = $CB_USER ]"
 if systemctl is-enabled --quiet claude-remote-control 2>/dev/null; then
   if systemctl is-active --quiet claude-remote-control; then echo "  OK   Remote Control running (session named $(hostname))"
   else echo "  WARN Remote Control not running (needs a claude.ai login; see 'journalctl -u claude-remote-control')"; fi
@@ -57,7 +71,8 @@ else
   echo "  WARN Remote Control is off: 'systemctl enable --now claude-remote-control' to use the Claude app"
 fi
 check "sshd refuses passwords"      "sshd -T 2>/dev/null | grep -qx 'passwordauthentication no'"
-note  "SSH key installed for root"  "test -s /root/.ssh/authorized_keys"
+check "sshd refuses root"           "sshd -T 2>/dev/null | grep -qx 'permitrootlogin no'"
+note  "SSH key installed for claude" "test -s $CB_HOME/.ssh/authorized_keys"
 if command -v tailscale >/dev/null 2>&1; then
   note "Tailscale logged in, for remote SSH ('tailscale up' if WARN)" "tailscale status --json | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get(\"BackendState\") != \"Running\")'"
   # Nothing should be published to the tailnet or the internet from this box.
@@ -71,7 +86,8 @@ check "unattended security upgrades on" "grep -q 'Unattended-Upgrade \"1\"' /etc
 if systemd-detect-virt --vm --quiet 2>/dev/null; then
   check "QEMU guest agent running" "systemctl is-active --quiet qemu-guest-agent"
 fi
-check "docker daemon running"       "systemctl is-active --quiet docker"
+check "rootless Docker running for claude" "as_claude docker info --format '{{json .SecurityOptions}}' | grep -q rootless"
+note  "rootful Docker daemon off"   "! systemctl is-active --quiet docker.service"
 note  "claudebox checkout present"  "test -d /opt/claudebox/.git"
 # Parse df once; an unreadable df is a "can't tell", not a failed box.
 DISK_PCT=$(df --output=pcent / 2>/dev/null | tail -1 | tr -dc 0-9)

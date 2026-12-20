@@ -3,13 +3,15 @@
 ## Environment
 - **OS**: Ubuntu 26.04 VM on Proxmox
 - **Working directory**: /project
-- **Timezone**: America/New_York by default (change it with `timedatectl set-timezone`)
-- **User**: root
+- **Timezone**: America/New_York by default (root changes it with `timedatectl set-timezone`)
+- **User**: `claude`, unprivileged: no sudo, no root. System packages and services are
+  root's job; when one is needed, say what to install rather than trying to get root.
 
 ## Available Tools
 - **Languages**: Node.js (latest LTS), Python 3 (system default), Go (latest), Rust (latest)
-- **Package managers**: npm, pip (use --break-system-packages), cargo, go install
-- **Docker**: Docker Engine + Compose plugin, running and ready
+- **Package managers**: npm (use `npx`, or a project-local install; global installs need root),
+  pip (`pip install --user --break-system-packages`, or a venv), cargo, go install
+- **Docker**: rootless Docker Engine + Compose, running as `claude` (no root daemon access)
 - **Access**: Remote Control from the Claude app (when enabled) and key-only SSH; there is no web UI
 - **Search tools**: ripgrep (rg), fd-find (fdfind), fzf
 - **Databases**: PostgreSQL client (psql), Redis client (redis-cli), SQLite3
@@ -45,7 +47,10 @@ API keys don't work), and the first use asks a one-time y/n confirmation, so do
 it from an interactive shell.
 
 ## Docker Usage
-Docker compose files should go in /docker/<service-name>/docker-compose.yml.
+Docker compose files should go in /project/docker/<service-name>/docker-compose.yml.
+Docker is rootless: containers can't bind ports below 1024 on the box (publish on
+8080 and the like), `network_mode: host` gets Docker's own network namespace rather
+than the box's, and `privileged` containers get no real privileges.
 Container images are never updated automatically. Pin image tags, and update
 deliberately with `docker compose pull && docker compose up -d`.
 

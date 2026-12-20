@@ -1,0 +1,18 @@
+#!/bin/sh
+# Managed by claudebox (/usr/local/bin/claude).
+# Claude Code never runs as root on this box. Run as root, this hands the
+# session to the unprivileged 'claude' user, starting in /project (or in the
+# current directory, if claude can use it).
+REAL=/home/claude/.local/bin/claude
+if [ "$(id -u)" != 0 ]; then
+  exec "$REAL" "$@"
+fi
+uid=$(id -u claude) || { echo "claudebox: the 'claude' user is missing; run claudebox-update" >&2; exit 1; }
+runuser -u claude -- test -r . -a -x . 2>/dev/null || cd /project || exit 1
+exec runuser -u claude -- env -i \
+  HOME=/home/claude USER=claude LOGNAME=claude SHELL=/bin/bash \
+  PATH="/home/claude/.local/bin:/home/claude/.cargo/bin:/home/claude/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+  LANG="${LANG:-en_US.UTF-8}" TERM="${TERM:-xterm-256color}" COLORTERM="${COLORTERM:-}" \
+  XDG_RUNTIME_DIR="/run/user/$uid" DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+  DOCKER_HOST="unix:///run/user/$uid/docker.sock" \
+  "$REAL" "$@"

@@ -6,8 +6,11 @@
 # again on every nightly claudebox-update. Re-running is safe: it refreshes
 # MANAGED config (settings, systemd unit, skills, update tooling) and installs
 # anything missing, while never touching USER STATE:
-#   - /root/.claude/.credentials.json      (Claude login)
-#   - files under /project                 (your work, incl. an edited CLAUDE.md)
+#   - /home/claude/.claude/.credentials.json  (Claude login)
+#   - files under /project                    (your work, incl. an edited CLAUDE.md)
+#
+# Claude Code runs as the unprivileged 'claude' user (guest/claude-user.sh),
+# never as root. Root only administers the box.
 #
 # Deliberately NOT 'set -e': one step failing must not abort the rest (a browser
 # download or a plugin install must never take down Docker/SSH/cron).
@@ -26,6 +29,8 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMPLATES="$REPO_DIR/templates"
 BINDIR="$REPO_DIR/bin"
 NPM_QUIET=(--no-fund --no-audit --loglevel=error)
+# shellcheck source=guest/claude-user.sh
+. "$REPO_DIR/guest/claude-user.sh"
 
 log()  { echo ">>> $*"; }
 # Every apt call goes through here. Unattended runs must never stop at a
@@ -121,6 +126,32 @@ APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 APT
 
+# ── The claude user: who Claude Code runs as ────────────────────────────────
+# No sudo, no docker group (both are root-equivalent), password locked (it logs
+# in by SSH key only). Lingering keeps its user systemd session, and with it its
+# rootless Docker and Remote Control, running without a login.
+if ! id "$CB_USER" >/dev/null 2>&1; then
+  log "Creating the unprivileged '$CB_USER' user"
+  useradd --create-home --home-dir "$CB_HOME" --shell /bin/bash --user-group "$CB_USER" \
+    || warn "could not create the $CB_USER user"
+fi
+passwd -l "$CB_USER" >/dev/null 2>&1 || true
+for g in sudo admin docker wheel lxd; do
+  gpasswd -d "$CB_USER" "$g" >/dev/null 2>&1 || true
+done
+rm -f "/etc/sudoers.d/$CB_USER"
+chmod 0750 "$CB_HOME"
+loginctl enable-linger "$CB_USER" >/dev/null 2>&1 || warn "could not enable lingering for $CB_USER"
+CB_UID=$(cb_uid)
+systemctl start "user@${CB_UID}.service" >/dev/null 2>&1 || true
+for _ in $(seq 1 30); do [ -S "/run/user/$CB_UID/bus" ] && break; sleep 1; done
+[ -S "/run/user/$CB_UID/bus" ] || warn "the $CB_USER user's systemd session did not start (rootless Docker needs it)"
+# Subordinate IDs for rootless Docker's user namespace (useradd normally adds them).
+if ! grep -q "^$CB_USER:" /etc/subuid 2>/dev/null || ! grep -q "^$CB_USER:" /etc/subgid 2>/dev/null; then
+  usermod --add-subuids 231072-296607 --add-subgids 231072-296607 "$CB_USER" || warn "could not add subordinate IDs for $CB_USER"
+fi
+install -m 0755 -D "$REPO_DIR/guest/claude-user.sh" /usr/local/lib/claudebox/claude-user.sh
+
 # ── Node.js (latest LTS) ────────────────────────────────────────────────────
 # Node 22+ (current LTS); an older node already on the box (pulled in as a
 # dependency, or from a previous release's apt repo) has to be replaced, not
@@ -177,40 +208,79 @@ print(next((f["sha256"] for r in json.load(sys.stdin) for f in r["files"] if f["
   rm -rf "$GO_TMP"
 fi
 
-# ── Rust (via rustup) ───────────────────────────────────────────────────────
-if ! command -v rustc >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/rustc" ]; then
-  log "Installing Rust (rustup)"
-  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y \
+# ── Rust (via rustup, for the claude user) ─────────────────────────────────
+if [ ! -x "$CB_HOME/.cargo/bin/rustup" ]; then
+  log "Installing Rust (rustup) for $CB_USER"
+  as_claude sh -c 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path' \
     || warn "Rust install failed"
 fi
 
-# ── Docker + Compose ────────────────────────────────────────────────────────
+# ── Docker: rootless, inside the claude user ───────────────────────────────
+# Docker's packages come from Docker's repo (get.docker.com sets it up). The
+# claude user gets its own rootless daemon (systemd --user), so Claude can use
+# Docker without any path to root. The rootful daemon is switched off, unless
+# it already runs containers (a box from an earlier release): those are left
+# alone, with a warning.
 if ! command -v docker >/dev/null 2>&1; then
   log "Installing Docker"
   curl -fsSL https://get.docker.com | sh || warn "Docker install failed"
 fi
 if command -v docker >/dev/null 2>&1; then
-  systemctl enable docker >/dev/null 2>&1 || true
-  systemctl is-active --quiet docker || systemctl start docker || true
-  dpkg -s docker-compose-plugin >/dev/null 2>&1 || apt_get install -y -qq docker-compose-plugin 2>/dev/null || true
+  apt_get install -y -qq docker-ce-rootless-extras docker-compose-plugin uidmap dbus-user-session slirp4netns \
+    || warn "rootless Docker packages failed to install"
+  # Ubuntu restricts unprivileged user namespaces through AppArmor; rootlesskit
+  # needs one. This is Docker's documented profile for the packaged binary.
+  if [ -x /usr/bin/rootlesskit ] && [ -d /etc/apparmor.d ]; then
+    cat > /etc/apparmor.d/usr.bin.rootlesskit <<'AA'
+# Managed by claudebox: let rootless Docker create its user namespace.
+abi <abi/4.0>,
+include <tunables/global>
+
+"/usr/bin/rootlesskit" flags=(unconfined) {
+  userns,
+
+  include if exists <local/usr.bin.rootlesskit>
+}
+AA
+    apparmor_parser -r /etc/apparmor.d/usr.bin.rootlesskit 2>/dev/null || warn "could not load the rootlesskit AppArmor profile"
+  fi
+  # Switch the system-wide daemon off first (Docker's setup tool expects it),
+  # unless it holds containers.
+  if [ -n "$(DOCKER_HOST=unix:///var/run/docker.sock docker ps -aq 2>/dev/null)" ]; then
+    warn "the rootful Docker daemon has containers, so it stays on; move them to $CB_USER's rootless Docker, then: systemctl disable --now docker.service docker.socket"
+  else
+    systemctl disable --now docker.service docker.socket >/dev/null 2>&1 || true
+  fi
+  if [ ! -f "$CB_HOME/.config/systemd/user/docker.service" ]; then
+    log "Setting up rootless Docker for $CB_USER"
+    as_claude dockerd-rootless-setuptool.sh install >/dev/null || warn "rootless Docker setup failed (see 'dockerd-rootless-setuptool.sh check' as $CB_USER)"
+  fi
+  as_claude systemctl --user enable --now docker >/dev/null 2>&1 || warn "rootless Docker did not start"
+  as_claude docker context use rootless >/dev/null 2>&1 || true
 fi
 
-# ── Claude Code (native installer) ──────────────────────────────────────────
-if ! command -v claude >/dev/null 2>&1 && [ ! -x "$HOME/.local/bin/claude" ]; then
-  log "Installing Claude Code"
-  # This box runs Claude as root by design (/root/.claude). The installer stops
-  # when it looks like it was run via sudo; the SUDO_* unset above prevents that,
-  # and this opt-in is a belt-and-braces guard (issue #8).
-  curl -fsSL https://claude.ai/install.sh | CLAUDE_INSTALL_ALLOW_SUDO=1 bash || warn "Claude Code install failed"
+# ── Claude Code (native installer, as the claude user) ─────────────────────
+# Boxes from earlier releases ran Claude as root: move its login, settings,
+# plugins and skills to the claude user (paths inside plugin records too), and
+# remove root's install.
+if [ -d /root/.claude ] && [ ! -e "$CB_HOME/.claude" ]; then
+  log "Moving Claude's login and settings from root to $CB_USER"
+  mv /root/.claude "$CB_HOME/.claude"
+  [ -f /root/.claude.json ] && mv /root/.claude.json "$CB_HOME/.claude.json"
+  grep -rlF /root/.claude "$CB_HOME/.claude/plugins" --include='*.json' 2>/dev/null \
+    | xargs -r sed -i "s#/root/\.claude#$CB_HOME/.claude#g"
+  chown -R "$CB_USER:$CB_USER" "$CB_HOME/.claude" "$CB_HOME/.claude.json" 2>/dev/null || true
 fi
-# Keep /usr/local/bin/claude pointing at the installed binary (idempotent).
-if [ -x "$HOME/.local/bin/claude" ]; then
-  ln -sf "$HOME/.local/bin/claude" /usr/local/bin/claude 2>/dev/null || true
-elif [ -x "$HOME/.claude/bin/claude" ]; then
-  ln -sf "$HOME/.claude/bin/claude" /usr/local/bin/claude 2>/dev/null || true
+rm -rf /root/.local/bin/claude /root/.local/share/claude /root/.claude/bin
+CLAUDE_REAL="$CB_HOME/.local/bin/claude"
+if [ ! -x "$CLAUDE_REAL" ]; then
+  log "Installing Claude Code for $CB_USER"
+  as_claude sh -c 'curl -fsSL https://claude.ai/install.sh | bash' || warn "Claude Code install failed"
 fi
-CLAUDE_BIN="$(command -v claude || echo /usr/local/bin/claude)"
-echo "    Claude Code: $("$CLAUDE_BIN" --version 2>/dev/null || echo 'version unknown')"
+# /usr/local/bin/claude: root typing `claude` gets a session as the claude user.
+install -m 0755 "$TEMPLATES/claude.wrapper" /usr/local/bin/claude
+claude_as() { as_claude "$CLAUDE_REAL" "$@"; }
+echo "    Claude Code: $(claude_as --version 2>/dev/null || echo 'version unknown')"
 
 # ── Claude settings (managed keys enforced; user additions preserved) ───────
 # Merge, don't clobber. The repo enforces the keys it owns (auto mode, the deny
@@ -224,12 +294,14 @@ echo "    Claude Code: $("$CLAUDE_BIN" --version 2>/dev/null || echo 'version un
 # now wrong or obsolete; they are stripped first, so a removal in the template
 # actually reaches deployed boxes (a pure additive merge never would).
 log "Merging managed Claude settings (preserving user additions)"
-mkdir -p /root/.claude
-if ! python3 "$REPO_DIR/guest/merge-settings.py" "$TEMPLATES/settings.json" /root/.claude/settings.json "$TEMPLATES/settings.retired.json"; then
+install -d -o "$CB_USER" -g "$CB_USER" -m 0700 "$CB_HOME/.claude"
+CB_SETTINGS="$CB_HOME/.claude/settings.json"
+if ! python3 "$REPO_DIR/guest/merge-settings.py" "$TEMPLATES/settings.json" "$CB_SETTINGS" "$TEMPLATES/settings.retired.json"; then
   warn "settings merge failed; falling back to the managed template"
-  install -m 0644 "$TEMPLATES/settings.json" /root/.claude/settings.json
+  install -m 0644 "$TEMPLATES/settings.json" "$CB_SETTINGS"
 fi
-chmod 0644 /root/.claude/settings.json
+chown "$CB_USER:$CB_USER" "$CB_SETTINGS"
+chmod 0644 "$CB_SETTINGS"
 
 # ── Plugin marketplaces + plugins (idempotent; non-fatal) ───────────────────
 # All curated plugins come from Anthropic's first-party marketplace
@@ -238,20 +310,20 @@ chmod 0644 /root/.claude/settings.json
 # shadow the official ones with the same names, and everything we want lives in
 # the official one. Older boxes that installed the demo copies get cleaned below.
 log "Ensuring plugin marketplaces + plugins"
-"$CLAUDE_BIN" plugin marketplace add anthropics/claude-plugins-official >/dev/null 2>&1 || true
-"$CLAUDE_BIN" plugin marketplace add obra/superpowers-marketplace       >/dev/null 2>&1 || true
+claude_as plugin marketplace add anthropics/claude-plugins-official >/dev/null 2>&1 || true
+claude_as plugin marketplace add obra/superpowers-marketplace       >/dev/null 2>&1 || true
 # Refresh the official index BEFORE installing: a freshly-added marketplace can
 # have a stale/empty plugin list, which silently makes name@official installs
 # fall through (how older boxes ended up with the demo-marketplace copies).
-"$CLAUDE_BIN" plugin marketplace update claude-plugins-official >/dev/null 2>&1 || true
+claude_as plugin marketplace update claude-plugins-official >/dev/null 2>&1 || true
 
 # `plugin list --json` gives one object per install with a stable `id`
 # ("name@marketplace"); fall back to the human-readable listing on a Claude Code
 # too old for --json. Either way, a bare grep of a name would also match e.g.
 # "code-review-extras", so match the full "name@marketplace" id.
-installed_plugins="$("$CLAUDE_BIN" plugin list --json 2>/dev/null \
+installed_plugins="$(claude_as plugin list --json 2>/dev/null \
   | python3 -c 'import json,sys; print("\n".join(p.get("id","") for p in json.load(sys.stdin)))' 2>/dev/null \
-  || "$CLAUDE_BIN" plugin list 2>/dev/null || true)"
+  || claude_as plugin list 2>/dev/null || true)"
 install_plugin() {  # install_plugin <name> <marketplace>
   local ref="$1@$2"
   grep -qxF "$ref" <<<"$installed_plugins" || grep -qF " $ref" <<<"$installed_plugins" \
@@ -259,7 +331,7 @@ install_plugin() {  # install_plugin <name> <marketplace>
   # --yes: a plugin with a marketplace-declared install command would otherwise
   # wait on a y/n prompt that a cron run can never answer. No-op for
   # the plugins below, which all install from git.
-  if "$CLAUDE_BIN" plugin install "$ref" --yes 2>/dev/null; then
+  if claude_as plugin install "$ref" --yes 2>/dev/null; then
     echo "    installed $ref"
   else
     warn "could not install plugin: $ref"
@@ -291,11 +363,11 @@ done
 # Idempotent no-op once a box is clean.
 for p in code-review commit-commands frontend-design security-guidance; do
   if grep -qF "${p}@claude-code-plugins" <<<"$installed_plugins"; then
-    "$CLAUDE_BIN" plugin uninstall "${p}@claude-code-plugins" >/dev/null 2>&1 \
+    claude_as plugin uninstall "${p}@claude-code-plugins" >/dev/null 2>&1 \
       && echo "    removed legacy ${p}@claude-code-plugins" || true
   fi
 done
-"$CLAUDE_BIN" plugin marketplace remove claude-code-plugins >/dev/null 2>&1 || true
+claude_as plugin marketplace remove claude-code-plugins >/dev/null 2>&1 || true
 
 # ── Language servers for the *-lsp plugins ──────────────────────────────────
 # The LSP plugins are thin: they shell out to these binaries via PATH and do NOT
@@ -312,10 +384,10 @@ command -v clangd >/dev/null 2>&1 || \
 if [ ! -x /usr/local/bin/gopls ] && [ -x /usr/local/go/bin/go ]; then
   GOBIN=/usr/local/bin /usr/local/go/bin/go install golang.org/x/tools/gopls@latest || warn "gopls install failed"
 fi
-if ! command -v rust-analyzer >/dev/null 2>&1 && [ -x "$HOME/.cargo/bin/rustup" ]; then
-  "$HOME/.cargo/bin/rustup" component add rust-analyzer >/dev/null 2>&1 \
-    && ln -sf "$("$HOME/.cargo/bin/rustup" which rust-analyzer 2>/dev/null)" /usr/local/bin/rust-analyzer \
-    || warn "rust-analyzer install failed"
+# rust-analyzer lives in the claude user's toolchain (~/.cargo/bin, on its PATH).
+[ -L /usr/local/bin/rust-analyzer ] && case "$(readlink /usr/local/bin/rust-analyzer)" in /root/*) rm -f /usr/local/bin/rust-analyzer ;; esac
+if [ -x "$CB_HOME/.cargo/bin/rustup" ] && [ ! -e "$CB_HOME/.cargo/bin/rust-analyzer" ]; then
+  as_claude rustup component add rust-analyzer >/dev/null 2>&1 || warn "rust-analyzer install failed"
 fi
 
 # ── webapp-testing skill (MANAGED — refreshed every converge) ───────────────
@@ -327,9 +399,10 @@ SKILLS_TMP="$(mktemp -d)"
 if git clone --depth 1 --filter=blob:none --sparse https://github.com/anthropics/skills.git "$SKILLS_TMP/skills" 2>/dev/null \
    && git -C "$SKILLS_TMP/skills" sparse-checkout set skills/webapp-testing >/dev/null 2>&1 \
    && [ -f "$SKILLS_TMP/skills/skills/webapp-testing/SKILL.md" ]; then
-  mkdir -p /root/.claude/skills
-  rm -rf /root/.claude/skills/webapp-testing
-  cp -R "$SKILLS_TMP/skills/skills/webapp-testing" /root/.claude/skills/webapp-testing
+  install -d -o "$CB_USER" -g "$CB_USER" "$CB_HOME/.claude/skills"
+  rm -rf "$CB_HOME/.claude/skills/webapp-testing"
+  cp -R "$SKILLS_TMP/skills/skills/webapp-testing" "$CB_HOME/.claude/skills/webapp-testing"
+  chown -R "$CB_USER:$CB_USER" "$CB_HOME/.claude/skills/webapp-testing"
 else
   warn "could not fetch webapp-testing skill (offline?); leaving existing copy"
 fi
@@ -350,18 +423,25 @@ if ! python3 -m pip show playwright >/dev/null 2>&1; then
   python3 -m pip install --break-system-packages -q playwright \
     || warn "pip install playwright failed"
 fi
-if ! ls -d /root/.cache/ms-playwright/chromium-* >/dev/null 2>&1; then
-  log "Downloading Chromium"
-  python3 -m playwright install --with-deps chromium \
-    || python3 -m playwright install chromium \
-    || warn "Chromium download failed (retry later)"
+# System libraries as root; the browser itself into the claude user's cache.
+if ! ls -d "$CB_HOME"/.cache/ms-playwright/chromium-* >/dev/null 2>&1; then
+  log "Downloading Chromium for $CB_USER"
+  python3 -m playwright install-deps chromium >/dev/null 2>&1 || warn "Chromium system dependencies failed"
+  as_claude python3 -m playwright install chromium || warn "Chromium download failed (retry later)"
 fi
+rm -rf /root/.cache/ms-playwright
 
 # ── /project + seed CLAUDE.md (USER-EDITABLE — written only if absent) ───────
-mkdir -p /project
+# /project is the claude user's: owned by it, and re-owned when root has left
+# files in it (a box from an earlier release, or root working there).
+install -d -o "$CB_USER" -g "$CB_USER" /project
+if [ -n "$(find /project -xdev \! -user "$CB_USER" -print -quit 2>/dev/null)" ]; then
+  log "Giving /project to $CB_USER"
+  chown -R "$CB_USER:$CB_USER" /project
+fi
 if [ ! -f /project/CLAUDE.md ]; then
   log "Seeding /project/CLAUDE.md"
-  install -m 0644 "$TEMPLATES/project-CLAUDE.md" /project/CLAUDE.md
+  install -o "$CB_USER" -g "$CB_USER" -m 0644 "$TEMPLATES/project-CLAUDE.md" /project/CLAUDE.md
 else
   echo "    /project/CLAUDE.md exists — left as-is"
 fi
@@ -375,16 +455,31 @@ fi
 # Key-only: passwords are never accepted over SSH, for root or anyone else. The
 # root password still works on the Proxmox console, which is the way back in if
 # no key is installed.
-log "Configuring sshd (key-only, no passwords)"
-sed -i "s/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/" /etc/ssh/sshd_config
+# Root never logs in over SSH: your key logs in as the claude user, and root is
+# for the Proxmox console. The keys cloud-init gave root are handed to claude
+# (only when claude has none, so keys you manage yourself are left alone), and
+# root login is turned off only once claude really has a key: never a lockout.
+log "Configuring sshd (key-only, no passwords, no root)"
+if [ ! -s "$CB_HOME/.ssh/authorized_keys" ] && [ -s /root/.ssh/authorized_keys ]; then
+  log "Giving root's SSH key(s) to $CB_USER"
+  install -d -o "$CB_USER" -g "$CB_USER" -m 0700 "$CB_HOME/.ssh"
+  install -o "$CB_USER" -g "$CB_USER" -m 0600 /root/.ssh/authorized_keys "$CB_HOME/.ssh/authorized_keys"
+fi
+if [ -s "$CB_HOME/.ssh/authorized_keys" ]; then
+  ROOT_LOGIN=no
+else
+  ROOT_LOGIN=prohibit-password
+  warn "$CB_USER has no SSH key, so root may still log in by key; add one to $CB_HOME/.ssh/authorized_keys"
+fi
+sed -i "s/^#*PermitRootLogin.*/PermitRootLogin $ROOT_LOGIN/" /etc/ssh/sshd_config
 sed -i "s/^#*PasswordAuthentication.*/PasswordAuthentication no/" /etc/ssh/sshd_config
 sed -i "s/^#*KbdInteractiveAuthentication.*/KbdInteractiveAuthentication no/" /etc/ssh/sshd_config
 if grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
   mkdir -p /etc/ssh/sshd_config.d
-  cat > /etc/ssh/sshd_config.d/00-claudebox.conf <<'SSHD'
+  cat > /etc/ssh/sshd_config.d/00-claudebox.conf <<SSHD
 # Managed by claudebox. Sorts before any other drop-in, and sshd keeps the first
 # value it sees, so these win over cloud-init's defaults.
-PermitRootLogin prohibit-password
+PermitRootLogin $ROOT_LOGIN
 PasswordAuthentication no
 KbdInteractiveAuthentication no
 PermitEmptyPasswords no
@@ -399,24 +494,25 @@ if sshd -t 2>/dev/null || /usr/sbin/sshd -t 2>/dev/null; then
 else
   warn "sshd config test failed; leaving the running sshd untouched"
 fi
-if [ ! -s /root/.ssh/authorized_keys ]; then
-  warn "no SSH key in /root/.ssh/authorized_keys: SSH logins are impossible until you add one (use the Proxmox console)"
-fi
 
 # ── Shell environment (MANAGED BLOCK — replaced, never duplicated) ──────────
-log "Applying managed .bashrc block"
+# The same block for root and for claude, with a red prompt for root and a
+# green one for claude, so it is always obvious which one you are.
+log "Applying managed .bashrc blocks"
 BEGIN="# >>> claudebox managed >>>"
 END="# <<< claudebox managed <<<"
-touch /root/.bashrc
-# Strip any prior managed block (and the legacy un-marked block from agentic.sh).
-sed -i "/$BEGIN/,/$END/d" /root/.bashrc
-sed -i '/# ── Claude Code Container ──/,/^cd \/project 2>\/dev\/null/d' /root/.bashrc
-{
-echo "$BEGIN"
-cat <<'BASHRC'
+# write_bashrc <file> <prompt colour> <extra lines>
+write_bashrc() {
+  touch "$1"
+  # Strip any prior managed block (and the legacy un-marked block from agentic.sh).
+  sed -i "/$BEGIN/,/$END/d" "$1"
+  sed -i '/# ── Claude Code Container ──/,/^cd \/project 2>\/dev\/null/d' "$1"
+  {
+  echo "$BEGIN"
+  cat <<'BASHRC'
 export EDITOR=nano
 export LANG=en_US.UTF-8
-export PATH="$HOME/.local/bin:$HOME/.claude/bin:$HOME/.cargo/bin:/usr/local/go/bin:$PATH"
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/go/bin:/usr/local/go/bin:$PATH"
 alias ll="ls -lah --color=auto"
 alias cls="clear"
 alias ..="cd .."
@@ -454,12 +550,16 @@ case "$(tty 2>/dev/null)" in
   /dev/ttyS*) export TERM=xterm-256color; nosystemdosc; fixsize ;;
   /dev/tty[0-9]*) nosystemdosc ;;
 esac
-# A clear prompt: red user@host for root, blue working directory.
-PS1='\[\033[1;31m\]\u@\h\[\033[0m\]:\[\033[1;34m\]\w\[\033[0m\]\$ '
-cd /project 2>/dev/null || true
 BASHRC
-echo "$END"
-} >> /root/.bashrc
+  printf '%s\n' "$3"
+  printf "PS1='\\\\[\\\\033[1;%sm\\\\]\\\\u@\\\\h\\\\[\\\\033[0m\\\\]:\\\\[\\\\033[1;34m\\\\]\\\\w\\\\[\\\\033[0m\\\\]\\\\\$ '\n" "$2"
+  echo 'cd /project 2>/dev/null || true'
+  echo "$END"
+  } >> "$1"
+}
+write_bashrc /root/.bashrc 31 '# Claude Code runs as the claude user: `claude` here starts it as claude; `su - claude` for its shell.'
+write_bashrc "$CB_HOME/.bashrc" 32 'export DOCKER_HOST="unix:///run/user/$(id -u)/docker.sock"   # rootless Docker'
+chown "$CB_USER:$CB_USER" "$CB_HOME/.bashrc"
 
 # Keep kernel messages off the console (where they land on top of the
 # prompt): errors and worse only. Everything still goes to the journal.
@@ -469,10 +569,10 @@ kernel.printk = 3 4 1 3
 SYSCTL
 sysctl -q -p /etc/sysctl.d/90-claudebox-console.conf 2>/dev/null || true
 
-# ── Git defaults (idempotent) ───────────────────────────────────────────────
-git config --global init.defaultBranch main
-git config --global core.editor nano
-git config --global pull.rebase false
+# ── Git defaults (idempotent, for the claude user) ─────────────────────────
+as_claude git config --global init.defaultBranch main
+as_claude git config --global core.editor nano
+as_claude git config --global pull.rebase false
 
 # ── No web UI: remove CloudCLI from boxes that had it ───────────────────────
 # Access is Remote Control (Claude app) plus key-only SSH. CloudCLI was a web
@@ -522,16 +622,19 @@ fi
 # ── Remote Control (MANAGED, opt-in) ────────────────────────────────────────
 # Keeps a Remote Control session, named after the host, open in the Claude app
 # across reboots: anyone signed in to your Claude account can then drive this
-# box as root from anywhere. So it is installed but OFF; turn it on yourself:
+# box as the claude user from anywhere. So it is installed but OFF; turn it on yourself:
 #   systemctl enable --now claude-remote-control
 # Restarted only when the unit changes, because a restart ends open sessions.
 log "Applying claude-remote-control.service unit (opt-in, not enabled here)"
 RC_CHANGED=0
-if ! cmp -s "$TEMPLATES/claude-remote-control.service" /etc/systemd/system/claude-remote-control.service 2>/dev/null; then
-  install -m 0644 "$TEMPLATES/claude-remote-control.service" /etc/systemd/system/claude-remote-control.service
+RC_NEW="$(mktemp)"
+sed "s#@CB_UID@#$(cb_uid)#g" "$TEMPLATES/claude-remote-control.service" > "$RC_NEW"
+if ! cmp -s "$RC_NEW" /etc/systemd/system/claude-remote-control.service 2>/dev/null; then
+  install -m 0644 "$RC_NEW" /etc/systemd/system/claude-remote-control.service
   systemctl daemon-reload
   RC_CHANGED=1
 fi
+rm -f "$RC_NEW"
 if systemctl is-enabled --quiet claude-remote-control 2>/dev/null; then
   if [ "$RC_CHANGED" = 1 ] && systemctl is-active --quiet claude-remote-control; then
     systemctl restart claude-remote-control || warn "claude-remote-control restart failed (check 'journalctl -u claude-remote-control')"
@@ -540,6 +643,24 @@ if systemctl is-enabled --quiet claude-remote-control 2>/dev/null; then
     systemctl is-active --quiet claude-remote-control || systemctl start claude-remote-control >/dev/null 2>&1 || true
   fi
 fi
+# The claude user may start, stop and restart Remote Control (after `claude auth
+# login`, say) without root, and nothing else: enabling it, or any other unit,
+# still needs root.
+apt_get install -y -qq polkitd >/dev/null 2>&1 || warn "polkitd install failed"
+install -d -m 0755 /etc/polkit-1/rules.d
+cat > /etc/polkit-1/rules.d/50-claudebox-remote-control.rules <<'POLKIT'
+// Managed by claudebox.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.systemd1.manage-units" &&
+        subject.user == "claude" &&
+        action.lookup("unit") == "claude-remote-control.service" &&
+        ["start", "stop", "restart"].indexOf(action.lookup("verb")) >= 0) {
+        return polkit.Result.YES;
+    }
+});
+POLKIT
+chmod 0644 /etc/polkit-1/rules.d/50-claudebox-remote-control.rules
+
 # /etc/claudebox can hold a year-long Claude token (and, briefly, a Tailscale auth key):
 # root-only, whatever mode a hand-made file was created with.
 mkdir -p /etc/claudebox

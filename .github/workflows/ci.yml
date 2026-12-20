@@ -17,11 +17,11 @@ jobs:
       - uses: actions/checkout@v4
       - name: Shell syntax
         run: |
-          for f in install.sh adopt.sh guest/converge.sh bin/claudebox-update bin/claudebox-doctor; do
+          for f in install.sh adopt.sh guest/converge.sh guest/claude-user.sh templates/claude.wrapper bin/claudebox-update bin/claudebox-doctor; do
             bash -n "$f"
           done
       - name: ShellCheck
-        run: shellcheck -S warning install.sh adopt.sh guest/converge.sh bin/claudebox-update bin/claudebox-doctor
+        run: shellcheck -x -S warning install.sh adopt.sh guest/converge.sh guest/claude-user.sh templates/claude.wrapper bin/claudebox-update bin/claudebox-doctor
       - name: Templates are valid JSON
         run: |
           python3 -m json.tool templates/settings.json >/dev/null

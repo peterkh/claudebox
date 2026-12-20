@@ -17,6 +17,8 @@
       "Edit(~/.claude.json)",
       "Edit(~/.cloudcli/auth.db)",
       "Edit(//etc/claudebox/claude-token.env)",
+      "Read(~/.claude-token.env)",
+      "Edit(~/.claude-token.env)",
       "Edit(//**/id_rsa)",
       "Edit(//**/id_ed25519)",
       "Bash(dd *)",

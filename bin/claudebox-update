@@ -20,6 +20,7 @@ export DEBIAN_FRONTEND=noninteractive
 
 CONF=/etc/claudebox/install.conf
 LOG=/var/log/claudebox-update.log
+CB_LIB=/usr/local/lib/claudebox/claude-user.sh
 
 # One run at a time: a manual run on top of the nightly one would have two
 # converges fighting over apt and npm.
@@ -77,24 +78,30 @@ fi
 echo ">>> [2/5] npm (latest)..."
 npm install -g --no-fund --no-audit --loglevel=error npm@latest || echo "    [WARN] npm self-update failed"
 
+# Claude Code and its toolchains belong to the claude user, never root. Read
+# the helper after converge, which may just have installed a newer one.
+# shellcheck source=guest/claude-user.sh
+. "$CB_LIB" 2>/dev/null || { echo "    [WARN] $CB_LIB missing; skipping Claude Code and toolchains"; CB_HOME=; }
+CLAUDE_REAL="${CB_HOME:-/nonexistent}/.local/bin/claude"
+
 echo ">>> [3/5] Claude Code..."
-CLAUDE_BEFORE="$(readlink -f /root/.local/bin/claude 2>/dev/null)"
+CLAUDE_BEFORE="$(readlink -f "$CLAUDE_REAL" 2>/dev/null)"
 # `claude update` is the documented manual update path for a native install
 # (DISABLE_AUTOUPDATER only stops the background check; it honors the
 # autoUpdatesChannel / minimumVersion settings). Fall back to re-running the
 # installer when claude is missing or too old to have `update`.
-if command -v claude >/dev/null 2>&1 && claude update; then
-  echo "    Claude Code: $(claude --version 2>/dev/null || echo 'version unknown')"
-else
-  # Root install is intentional here. If this was run via `sudo claudebox-update`,
-  # the installer would stop on the sudo check without this opt-in (issue #8).
-  curl -fsSL https://claude.ai/install.sh | CLAUDE_INSTALL_ALLOW_SUDO=1 bash || echo "    [WARN] Claude Code update failed"
+if [ -n "${CB_HOME:-}" ]; then
+  if [ -x "$CLAUDE_REAL" ] && as_claude "$CLAUDE_REAL" update; then
+    echo "    Claude Code: $(as_claude "$CLAUDE_REAL" --version 2>/dev/null || echo 'version unknown')"
+  else
+    as_claude sh -c 'curl -fsSL https://claude.ai/install.sh | bash' || echo "    [WARN] Claude Code update failed"
+  fi
 fi
 
 # Remote Control keeps running the Claude Code it started with, so move it to
 # the new one, but only when the version actually changed: a restart ends the
 # open Remote Control session (the Claude app shows it as ended; start a new one).
-if [ -n "$CLAUDE_BEFORE" ] && [ "$(readlink -f /root/.local/bin/claude 2>/dev/null)" != "$CLAUDE_BEFORE" ] &&
+if [ -n "$CLAUDE_BEFORE" ] && [ "$(readlink -f "$CLAUDE_REAL" 2>/dev/null)" != "$CLAUDE_BEFORE" ] &&
    systemctl is-active --quiet claude-remote-control 2>/dev/null; then
   echo "    restarting Remote Control on the new Claude Code"
   systemctl restart claude-remote-control || echo "    [WARN] claude-remote-control restart failed (see 'journalctl -u claude-remote-control')"
@@ -103,8 +110,8 @@ fi
 echo ">>> [4/5] Toolchains (Rust, gopls, npm dev tools, Playwright)..."
 # converge installs these when missing (and keeps Go itself current); this is
 # what moves them forward afterwards. Each one is independent and best-effort.
-if [ -x /root/.cargo/bin/rustup ]; then
-  /root/.cargo/bin/rustup update >/dev/null 2>&1 || echo "    [WARN] rustup update failed"
+if [ -n "${CB_HOME:-}" ] && [ -x "$CB_HOME/.cargo/bin/rustup" ]; then
+  as_claude rustup update >/dev/null 2>&1 || echo "    [WARN] rustup update failed"
 fi
 if [ -x /usr/local/go/bin/go ]; then
   GOBIN=/usr/local/bin /usr/local/go/bin/go install golang.org/x/tools/gopls@latest \
@@ -118,7 +125,8 @@ python3 -m pip install --break-system-packages -q --upgrade playwright \
   || echo "    [WARN] Python Playwright update failed"
 # A new Playwright wants its own Chromium build; this does nothing when the
 # right one is already in the cache.
-python3 -m playwright install chromium >/dev/null 2>&1 || echo "    [WARN] Chromium refresh (Python Playwright) failed"
+python3 -m playwright install-deps chromium >/dev/null 2>&1 || echo "    [WARN] Chromium system dependencies failed"
+[ -n "${CB_HOME:-}" ] && { as_claude python3 -m playwright install chromium >/dev/null 2>&1 || echo "    [WARN] Chromium refresh (Python Playwright) failed"; }
 
 # Container images are NOT auto-updated: a nightly Watchtower run (with the
 # Docker socket mounted) pulled whatever each unpinned tag pointed at. Update
