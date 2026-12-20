@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # ============================================================================
-# claudelxc converge - idempotent in-container setup.
+# claudebox converge - idempotent in-container setup.
 #
 # Runs INSIDE the LXC as root. Invoked once at deploy time by install.sh, and
-# again on every nightly claudelxc-update. Re-running is safe: it refreshes
+# again on every nightly claudebox-update. Re-running is safe: it refreshes
 # MANAGED config (settings, systemd unit, skills, update tooling) and installs
 # anything missing, while never touching USER STATE:
 #   - /root/.claude/.credentials.json      (Claude login)
@@ -37,18 +37,36 @@ apt_get() {
 }
 warn() { echo "    [WARN] $*"; }
 
-log "claudelxc converge starting (repo: $REPO_DIR)"
+log "claudebox converge starting (repo: $REPO_DIR)"
+
+# ── One-time migration from claudelxc (the project this was forked from) ────
+# A box adopted from serversathome/claudelxc still has that project's cron job,
+# which would keep pulling and running ITS code as root every night. Carry the
+# user state over (Claude token, timezone choice), then remove every trace.
+mkdir -p /etc/claudebox
+if [ -d /etc/claudelxc ] || [ -e /etc/cron.d/claudelxc ] || [ -d /opt/claudelxc ]; then
+  log "Migrating from claudelxc"
+  rm -f /etc/cron.d/claudelxc /etc/logrotate.d/claudelxc \
+        /usr/local/bin/claudelxc-update /usr/local/bin/claudelxc-doctor \
+        /etc/ssh/sshd_config.d/00-claudelxc.conf
+  for f in claude-token.env timezone-set; do
+    [ -e "/etc/claudelxc/$f" ] && [ ! -e "/etc/claudebox/$f" ] && mv "/etc/claudelxc/$f" "/etc/claudebox/$f"
+  done
+  rm -rf /etc/claudelxc
+  [ "$REPO_DIR" != /opt/claudelxc ] && rm -rf /opt/claudelxc
+  sed -i '/# >>> claudelxc managed >>>/,/# <<< claudelxc managed <<</d' /root/.bashrc 2>/dev/null || true
+fi
 
 # ── Timezone ────────────────────────────────────────────────────────────────
 # Set once, at the first converge, then left alone: a box whose owner changes
 # the timezone (timedatectl set-timezone ...) keeps it across nightly runs.
-mkdir -p /etc/claudelxc
-if [ ! -f /etc/claudelxc/timezone-set ]; then
+mkdir -p /etc/claudebox
+if [ ! -f /etc/claudebox/timezone-set ]; then
   log "Timezone -> America/New_York (first run only)"
   ln -sf /usr/share/zoneinfo/America/New_York /etc/localtime
   echo "America/New_York" > /etc/timezone
   dpkg-reconfigure -f noninteractive tzdata >/dev/null 2>&1 || true
-  touch /etc/claudelxc/timezone-set
+  touch /etc/claudebox/timezone-set
 fi
 
 # ── Locale ──────────────────────────────────────────────────────────────────
@@ -86,12 +104,12 @@ apt_get install -y -qq \
   postgresql-client redis-tools \
   || warn "some base packages failed to install"
 
-# ── Daily security patches, independent of claudelxc-update ─────────────────
+# ── Daily security patches, independent of claudebox-update ─────────────────
 # The nightly update also upgrades everything, but if it breaks (or is turned
 # off), Ubuntu's own security updates must still land.
 apt_get install -y -qq unattended-upgrades || warn "unattended-upgrades install failed"
 cat > /etc/apt/apt.conf.d/20auto-upgrades <<'APT'
-// Managed by claudelxc.
+// Managed by claudebox.
 APT::Periodic::Update-Package-Lists "1";
 APT::Periodic::Unattended-Upgrade "1";
 APT
@@ -118,7 +136,7 @@ if command -v node >/dev/null 2>&1; then
   # the CloudCLI allowlist that replaced it (no native modules are needed now).
   npm config delete dangerously-allow-all-scripts 2>/dev/null || true
   npm config delete allow-scripts --location=user 2>/dev/null || true
-  # Global dev tools — install only if absent (claudelxc-update keeps them current).
+  # Global dev tools — install only if absent (claudebox-update keeps them current).
   command -v prettier >/dev/null 2>&1 || \
     npm install -g "${NPM_QUIET[@]}" typescript ts-node eslint prettier || warn "global npm tools failed"
 fi
@@ -356,8 +374,8 @@ sed -i "s/^#*PasswordAuthentication.*/PasswordAuthentication no/" /etc/ssh/sshd_
 sed -i "s/^#*KbdInteractiveAuthentication.*/KbdInteractiveAuthentication no/" /etc/ssh/sshd_config
 if grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
   mkdir -p /etc/ssh/sshd_config.d
-  cat > /etc/ssh/sshd_config.d/00-claudelxc.conf <<'SSHD'
-# Managed by claudelxc. Sorts before any other drop-in, and sshd keeps the first
+  cat > /etc/ssh/sshd_config.d/00-claudebox.conf <<'SSHD'
+# Managed by claudebox. Sorts before any other drop-in, and sshd keeps the first
 # value it sees, so these win over cloud-init's defaults.
 PermitRootLogin prohibit-password
 PasswordAuthentication no
@@ -365,7 +383,7 @@ KbdInteractiveAuthentication no
 PermitEmptyPasswords no
 MaxAuthTries 3
 SSHD
-  chmod 0644 /etc/ssh/sshd_config.d/00-claudelxc.conf
+  chmod 0644 /etc/ssh/sshd_config.d/00-claudebox.conf
 fi
 # Never restart into a config sshd rejects — that locks the box out of SSH.
 if sshd -t 2>/dev/null || /usr/sbin/sshd -t 2>/dev/null; then
@@ -380,8 +398,8 @@ fi
 
 # ── Shell environment (MANAGED BLOCK — replaced, never duplicated) ──────────
 log "Applying managed .bashrc block"
-BEGIN="# >>> claudelxc managed >>>"
-END="# <<< claudelxc managed <<<"
+BEGIN="# >>> claudebox managed >>>"
+END="# <<< claudebox managed <<<"
 touch /root/.bashrc
 # Strip any prior managed block (and the legacy un-marked block from agentic.sh).
 sed -i "/$BEGIN/,/$END/d" /root/.bashrc
@@ -444,7 +462,7 @@ if command -v tailscale >/dev/null 2>&1; then
   ts_running() { tailscale status --json 2>/dev/null | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("BackendState") != "Running")' 2>/dev/null; }
   # A one-time auth key dropped by the installer joins the tailnet unattended,
   # then is destroyed. Without one: run `tailscale up` once yourself.
-  TS_KEY=/etc/claudelxc/tailscale-authkey
+  TS_KEY=/etc/claudebox/tailscale-authkey
   if ! ts_running && [ -s "$TS_KEY" ]; then
     log "Joining the tailnet with the provided auth key"
     tailscale up --auth-key="file:$TS_KEY" --hostname="$(hostname)" || warn "tailscale up failed"
@@ -474,24 +492,24 @@ if systemctl is-enabled --quiet claude-remote-control 2>/dev/null; then
     systemctl is-active --quiet claude-remote-control || systemctl start claude-remote-control >/dev/null 2>&1 || true
   fi
 fi
-# /etc/claudelxc can hold a year-long Claude token (and, briefly, a Tailscale auth key):
+# /etc/claudebox can hold a year-long Claude token (and, briefly, a Tailscale auth key):
 # root-only, whatever mode a hand-made file was created with.
-mkdir -p /etc/claudelxc
-chmod 0700 /etc/claudelxc
-[ -e /etc/claudelxc/claude-token.env ] && chmod 0600 /etc/claudelxc/claude-token.env
+mkdir -p /etc/claudebox
+chmod 0700 /etc/claudebox
+[ -e /etc/claudebox/claude-token.env ] && chmod 0600 /etc/claudebox/claude-token.env
 
 # ── Update tooling (MANAGED — copied from the repo each converge) ───────────
-log "Installing update tooling (claudelxc-update / claudelxc-doctor)"
-install -m 0755 "$BINDIR/claudelxc-update" /usr/local/bin/claudelxc-update
-install -m 0755 "$BINDIR/claudelxc-doctor" /usr/local/bin/claudelxc-doctor
+log "Installing update tooling (claudebox-update / claudebox-doctor)"
+install -m 0755 "$BINDIR/claudebox-update" /usr/local/bin/claudebox-update
+install -m 0755 "$BINDIR/claudebox-doctor" /usr/local/bin/claudebox-doctor
 # Back-compat aliases for the old agentic-* names.
-ln -sf /usr/local/bin/claudelxc-update /usr/local/bin/agentic-update
-ln -sf /usr/local/bin/claudelxc-doctor /usr/local/bin/agentic-doctor
+ln -sf /usr/local/bin/claudebox-update /usr/local/bin/agentic-update
+ln -sf /usr/local/bin/claudebox-doctor /usr/local/bin/agentic-doctor
 
-install -m 0644 "$TEMPLATES/cron.claudelxc" /etc/cron.d/claudelxc
+install -m 0644 "$TEMPLATES/cron.claudebox" /etc/cron.d/claudebox
 rm -f /etc/cron.d/agentic-update   # remove the legacy weekly cron if present
-cat > /etc/logrotate.d/claudelxc <<'LOGROTATE'
-/var/log/claudelxc-update.log {
+cat > /etc/logrotate.d/claudebox <<'LOGROTATE'
+/var/log/claudebox-update.log {
     monthly
     rotate 3
     compress
@@ -504,4 +522,4 @@ LOGROTATE
 apt_get -y -qq autoremove || true
 apt_get -qq clean || true
 
-log "claudelxc converge complete"
+log "claudebox converge complete"

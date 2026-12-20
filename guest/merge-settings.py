@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Merge claudelxc's managed settings into an existing settings.json in place.
+"""Merge claudebox's managed settings into an existing settings.json in place.
 
 Usage: merge-settings.py <managed-template.json> <target-settings.json> [retired.json]
 
@@ -20,7 +20,7 @@ Rules (managed applied over the user's current file):
   - any key present only in the user's file is left untouched.
 
 Because the merge only ever ADDS, a managed key or list item that a later
-claudelxc release drops from the template would otherwise live on forever in
+claudebox release drops from the template would otherwise live on forever in
 every deployed box. The optional retired.json names those: it mirrors the
 settings shape, where a list under a dict key is the set of KEYS to delete
 from that dict (e.g. "env": ["OLD_VAR"]) and a list under a list key is the

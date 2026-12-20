@@ -20,7 +20,7 @@ Actions are auto-approved but pass through a background safety classifier that
 still blocks catastrophic commands (rm -rf /, rm -rf ~). A deny floor in
 ~/.claude/settings.json applies in every mode. Anywhere on the box it blocks
 reading .env files, SSH private keys (id_rsa, id_ed25519) and stored logins
-(.credentials.json, ~/.claude.json, /etc/claudelxc/claude-token.env), and blocks editing
+(.credentials.json, ~/.claude.json, /etc/claudebox/claude-token.env), and blocks editing
 the keys and logins; inside the working directory it also blocks *.pem files
 and anything under a secrets/ folder. Do not try to work around it.
 
@@ -58,7 +58,7 @@ All Docker containers in this LXC need `security_opt: [apparmor=unconfined]`.
   `/effort` to raise or lower effort for a session
 
 ## Staying up to date
-This box self-updates from the `claudelxc` repo nightly — see `claudelxc-update`.
+This box self-updates from the `claudebox` repo nightly — see `claudebox-update`.
 It pulls the latest deploy logic from the tracked branch, re-applies the
 idempotent converge (so improvements to the deployer reach this box on their own),
 then refreshes packages and runs a health check. Your logins, credentials, and

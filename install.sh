@@ -1,26 +1,26 @@
 #!/usr/bin/env bash
 # ============================================================================
-# claudelxc - Claude Code LXC Deployer for Proxmox
+# claudebox - Claude Code LXC Deployer for Proxmox
 # Creates a fully provisioned Ubuntu 26.04 LXC container ready for Claude Code,
 # then hands it over to an idempotent converge that also self-updates nightly.
 #
 # Run on your Proxmox host:
-#   bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudelxc/stable/install.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudebox/stable/install.sh)
 #
 # Env overrides (advanced):
-#   CLAUDELXC_REPO   git URL to clone into the box   (default: this repo)
-#   CLAUDELXC_BRANCH branch the box tracks + pulls   (default: stable)
-#   CLAUDELXC_TUI=0  plain questions instead of the full-screen form
+#   CLAUDEBOX_REPO   git URL to clone into the box   (default: this repo)
+#   CLAUDEBOX_BRANCH branch the box tracks + pulls   (default: stable)
+#   CLAUDEBOX_TUI=0  plain questions instead of the full-screen form
 #                    (same as running with --plain)
 #
-# GitHub: https://github.com/peterkh/claudelxc
+# GitHub: https://github.com/peterkh/claudebox
 # ============================================================================
 
 set -Eeuo pipefail
 
-REPO="${CLAUDELXC_REPO:-https://github.com/peterkh/claudelxc.git}"
-BRANCH="${CLAUDELXC_BRANCH:-stable}"
-CHECKOUT="/opt/claudelxc"
+REPO="${CLAUDEBOX_REPO:-https://github.com/peterkh/claudebox.git}"
+BRANCH="${CLAUDEBOX_BRANCH:-stable}"
+CHECKOUT="/opt/claudebox"
 
 # ── Colors & Helpers ────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'
@@ -31,7 +31,7 @@ warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error()   { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
 
 # Never die silently: any command that trips `set -e` says so, with a line number.
-trap 'rc=$?; echo -e "\n${RED}[ERROR]${NC} install.sh aborted at line ${LINENO} (exit ${rc}).\n        Please report this with the output above: https://github.com/peterkh/claudelxc/issues" >&2' ERR
+trap 'rc=$?; echo -e "\n${RED}[ERROR]${NC} install.sh aborted at line ${LINENO} (exit ${rc}).\n        Please report this with the output above: https://github.com/peterkh/claudebox/issues" >&2' ERR
 
 header() {
   echo ""
@@ -48,7 +48,7 @@ preflight() {
   command -v pveam &>/dev/null || error "pveam not found. Are you running this on a Proxmox host?"
   [[ -t 0 ]] || error "This installer is interactive but stdin is not a terminal.
         Use process substitution rather than a pipe:
-          bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudelxc/stable/install.sh)"
+          bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudebox/stable/install.sh)"
 }
 
 # ── Host discovery helpers ──────────────────────────────────────────────────
@@ -182,7 +182,7 @@ problems() {
 # On a terminal that can show it, the settings are one full-screen form
 # (Python's curses, part of python3's standard library): arrow keys, Enter to
 # change a setting, Esc = back. Without python3, on a terminal that is too
-# small or can't do it, or with --plain / CLAUDELXC_TUI=0, the questions are
+# small or can't do it, or with --plain / CLAUDEBOX_TUI=0, the questions are
 # asked one by one. TUI_PY is the program; tui runs one screen of it.
 TUI=0
 TUI_TITLE="Claude Code LXC Deployer (Proxmox)"
@@ -453,7 +453,7 @@ PY
 
 # tui_init — use the full-screen form if this terminal can show it (60x16 at least).
 tui_init() {
-  [[ "${CLAUDELXC_TUI:-1}" != 0 ]] || return 0
+  [[ "${CLAUDEBOX_TUI:-1}" != 0 ]] || return 0
   command -v python3 &>/dev/null || return 0
   { : </dev/tty; } 2>/dev/null || return 0
   [[ "${TERM:-dumb}" != dumb ]] || return 0
@@ -819,21 +819,21 @@ start_container() {
   success "Container is online."
 }
 
-# ── Bootstrap: clone claudelxc into the box, record config, run converge ────
+# ── Bootstrap: clone claudebox into the box, record config, run converge ────
 bootstrap_container() {
-  info "Bootstrapping container (installing git + cloning claudelxc @ $BRANCH)..."
+  info "Bootstrapping container (installing git + cloning claudebox @ $BRANCH)..."
   pct exec "$CT_ID" -- bash -c "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq git ca-certificates" \
     || error "Failed to install git in the container."
   pct exec "$CT_ID" -- rm -rf "$CHECKOUT"
   pct exec "$CT_ID" -- git clone --depth 1 --branch "$BRANCH" "$REPO" "$CHECKOUT" \
     || error "Failed to clone $REPO ($BRANCH) into the container."
-  pct exec "$CT_ID" -- mkdir -p /etc/claudelxc
+  pct exec "$CT_ID" -- mkdir -p /etc/claudebox
   # Values go in as arguments, never spliced into the command string.
-  pct exec "$CT_ID" -- bash -c 'printf "REPO=%s\nBRANCH=%s\nCHECKOUT=%s\n" "$1" "$2" "$3" > /etc/claudelxc/install.conf' _ "$REPO" "$BRANCH" "$CHECKOUT"
+  pct exec "$CT_ID" -- bash -c 'printf "REPO=%s\nBRANCH=%s\nCHECKOUT=%s\n" "$1" "$2" "$3" > /etc/claudebox/install.conf' _ "$REPO" "$BRANCH" "$CHECKOUT"
 
   info "Running converge (this takes a few minutes)..."
   pct exec "$CT_ID" -- "$CHECKOUT/guest/converge.sh" \
-    || warn "Converge reported errors; check output above and run 'claudelxc-doctor' in the box."
+    || warn "Converge reported errors; check output above and run 'claudebox-doctor' in the box."
 }
 
 # ── Write Proxmox Notes ─────────────────────────────────────────────────────
@@ -853,16 +853,16 @@ write_notes() {
 Log in, then run `claude` (the shell auto-cd's to `/project`).
 
 ## Update & health
-- **Self-updates nightly** from the `claudelxc` repo (stable branch): pulls the
+- **Self-updates nightly** from the `claudebox` repo (stable branch): pulls the
   latest deploy logic, re-applies it, refreshes packages, runs a health check.
-- `claudelxc-update` — force a full update pass now. Log: `/var/log/claudelxc-update.log`
-- `claudelxc-doctor` — run the health check on its own
-- Auto-runs daily at 4 AM, container time. (Delete `/etc/cron.d/claudelxc` to disable.)
+- `claudebox-update` — force a full update pass now. Log: `/var/log/claudebox-update.log`
+- `claudebox-doctor` — run the health check on its own
+- Auto-runs daily at 4 AM, container time. (Delete `/etc/cron.d/claudebox` to disable.)
 
 ## Service & config
 - `systemctl status claude-remote-control` — Remote Control (off until you enable it)
 - Permissions: **auto mode** + secret deny-floor — `/root/.claude/settings.json`
-- Deploy source of truth: `/opt/claudelxc` (git checkout)
+- Deploy source of truth: `/opt/claudebox` (git checkout)
 
 ---
 _IP above is the address at deploy time; on DHCP it may change (check with `pct exec __CTID__ -- hostname -I`)._
@@ -897,14 +897,14 @@ print_summary() {
   echo ""
   echo -e "  ${BOLD}Start Claude Code:${NC} ${CYAN}claude${NC}  (shell auto-cd's to /project)"
   echo -e "  ${BOLD}Permissions:${NC} Auto mode (classifier-guarded) + deny floor for secrets"
-  echo -e "  ${BOLD}Updates:${NC}     Self-updates nightly from ${BRANCH}. Force now: ${CYAN}claudelxc-update${NC}"
-  echo -e "  ${BOLD}Health:${NC}      ${CYAN}claudelxc-doctor${NC}"
+  echo -e "  ${BOLD}Updates:${NC}     Self-updates nightly from ${BRANCH}. Force now: ${CYAN}claudebox-update${NC}"
+  echo -e "  ${BOLD}Health:${NC}      ${CYAN}claudebox-doctor${NC}"
   echo ""
 }
 
 # ── Main ──────────────────────────────────────────────────────────────────
 main() {
-  [[ "${1:-}" == --plain ]] && CLAUDELXC_TUI=0
+  [[ "${1:-}" == --plain ]] && CLAUDEBOX_TUI=0
   header
   preflight
   get_config

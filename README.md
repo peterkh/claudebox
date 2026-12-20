@@ -1,18 +1,22 @@
-# claudelxc
+# claudebox
 
 **Turn a Proxmox host into a fully provisioned, self-updating Claude Code box — with one command.**
 
-`claudelxc` builds an Ubuntu 26.04 LXC running [Claude Code](https://claude.ai/code) in
+`claudebox` builds an Ubuntu 26.04 LXC running [Claude Code](https://claude.ai/code) in
 permission **auto mode** on top of a full dev toolchain, that you drive from the Claude app on
 your phone (Remote Control) or over key-only SSH — and then keeps the whole thing up to date on
 its own. There is deliberately no web UI.
+
+A security-hardened fork of [serversathome/claudelxc](https://github.com/serversathome/claudelxc).
+Changes from upstream are reviewed before they are merged here, because every box runs this
+repo's `stable` branch as root each night.
 
 ## Quick start
 
 Run on your **Proxmox host**, as root:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudelxc/stable/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudebox/stable/install.sh)
 ```
 
 Check the settings on one screen (container ID, CPU/RAM/disk, storage, bridge, network): pick one
@@ -23,7 +27,7 @@ box is up. SSH in with your key, then [log in and turn on Remote Control](#remot
 to drive it from the Claude app.
 
 Prefer plain one-by-one questions? Add `--plain`:
-`bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudelxc/stable/install.sh) --plain`
+`bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudebox/stable/install.sh) --plain`
 
 ## What you get
 
@@ -44,7 +48,7 @@ Prefer plain one-by-one questions? Add `--plain`:
 
 ## It keeps itself updated
 
-Every box updates itself **nightly** — no action needed. It pulls the latest `claudelxc`,
+Every box updates itself **nightly** — no action needed. It pulls the latest `claudebox`,
 re-applies the setup, then refreshes the OS, Claude Code and the language toolchains,
 and finishes with a health check. Security patches for the OS are also applied daily by
 `unattended-upgrades`, independent of this. Your logins and everything under `/project` are
@@ -53,22 +57,23 @@ preserved across updates.
 Force it any time from inside the box:
 
 ```bash
-claudelxc-update      # full update pass right now
-claudelxc-doctor      # just the health check
+claudebox-update      # full update pass right now
+claudebox-doctor      # just the health check
 ```
 
-Update log: `/var/log/claudelxc-update.log`. To turn nightly updates off, delete
-`/etc/cron.d/claudelxc`. Updates run at 4 AM in the box's timezone, which starts as
+Update log: `/var/log/claudebox-update.log`. To turn nightly updates off, delete
+`/etc/cron.d/claudebox`. Updates run at 4 AM in the box's timezone, which starts as
 America/New_York; change it with `timedatectl set-timezone <zone>` and it stays changed.
 
 ## Already have an older box?
 
-If you deployed a Claude Code box with an earlier version of this script (or the old
-`agentic.sh`), it has Claude Code but **won't self-update** — improvements never reach it. Adopt
-it into the self-updating fleet without rebuilding. Run this **inside that container**, as root:
+If you have a Claude Code box built with upstream `claudelxc`, an earlier version of this
+script or the old `agentic.sh`, adopt it instead of rebuilding. A `claudelxc` box would
+otherwise keep pulling upstream's code every night; adopting removes its cron job, commands
+and checkout, and keeps your Claude token and timezone. Run this **inside that container**, as root:
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudelxc/stable/adopt.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudebox/stable/adopt.sh)
 ```
 
 It brings the box fully up to spec (installs the nightly updater and anything missing, and
@@ -81,9 +86,9 @@ deploy. What's preserved vs. changed:
   env, the curated plugins) are enforced, while anything you added — your own enabled plugins,
   custom permissions, statusLine, hooks — is preserved. Managed entries that a newer release
   retires (see `templates/settings.retired.json`) are removed. A pre-adopt copy is still saved
-  as `settings.json.pre-claudelxc`.
+  as `settings.json.pre-claudebox`.
 
-Re-running is safe. Afterward, `claudelxc-doctor` should come back all-green.
+Re-running is safe. Afterward, `claudebox-doctor` should come back all-green.
 
 ## SSH
 
@@ -125,7 +130,7 @@ when the nightly update installs one. That restart ends the open session; start 
 the app.
 
 A full login lasts about a month and then has to be done again; it cannot be renewed
-automatically. `claudelxc-doctor` (and the nightly update log) warns a week before it runs
+automatically. `claudebox-doctor` (and the nightly update log) warns a week before it runs
 out, and `claude auth status` shows the exact date.
 
 - **Watch the session's terminal:** `tmux -L claude-rc attach` (detach with Ctrl-b d)
@@ -139,12 +144,12 @@ them. If your own apps on the box call `claude -p`, keep one in its own file:
 
 ```bash
 claude setup-token    # copy the token it prints
-install -m 600 /dev/null /etc/claudelxc/claude-token.env
-nano /etc/claudelxc/claude-token.env   # one line: CLAUDE_CODE_OAUTH_TOKEN=<the token>
+install -m 600 /dev/null /etc/claudebox/claude-token.env
+nano /etc/claudebox/claude-token.env   # one line: CLAUDE_CODE_OAUTH_TOKEN=<the token>
 ```
 
-Apps read it into their environment: `EnvironmentFile=-/etc/claudelxc/claude-token.env` in a
-systemd unit, `env_file: /etc/claudelxc/claude-token.env` in a compose file (with `/root/.local`
+Apps read it into their environment: `EnvironmentFile=-/etc/claudebox/claude-token.env` in a
+systemd unit, `env_file: /etc/claudebox/claude-token.env` in a compose file (with `/root/.local`
 mounted for the binary). Do **not** put the token in `settings.json` `env` or your shell
 profile: there it overrides the full login for every Claude process, Remote Control included
 (the doctor flags it).

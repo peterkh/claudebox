@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# claudelxc-doctor - health check for the Claude Code container.
+# claudebox-doctor - health check for the Claude Code container.
 # Exit 0 = healthy, non-zero = one or more checks failed.
 LOG_TAG="[doctor]"
 rc=0
@@ -15,7 +15,7 @@ check "settings.json is valid JSON" "python3 -m json.tool /root/.claude/settings
 # Login: ask Claude Code itself. A credentials file on disk proves nothing (an
 # expired login leaves one behind). A full claude.ai login is what Remote
 # Control needs and it expires (about a month). A long-lived token in
-# /etc/claudelxc/claude-token.env serves only your own `claude -p` apps.
+# /etc/claudebox/claude-token.env serves only your own `claude -p` apps.
 AUTH_LINE="$(cd /project 2>/dev/null || cd /; env -u CLAUDE_CODE_OAUTH_TOKEN claude auth status 2>/dev/null | python3 -c '
 import json, sys, datetime
 try:
@@ -33,7 +33,7 @@ elif exp:
 else:
     print("full")
 ' 2>/dev/null)"
-TOKEN_FILE=/etc/claudelxc/claude-token.env
+TOKEN_FILE=/etc/claudebox/claude-token.env
 case "$AUTH_LINE" in
   "full "*" "*)
     set -- $AUTH_LINE
@@ -69,7 +69,7 @@ fi
 check "no CloudCLI web UI running"  "! systemctl is-active --quiet cloudcli && ! ss -ltn | grep -q ':3001 '"
 check "unattended security upgrades on" "grep -q 'Unattended-Upgrade \"1\"' /etc/apt/apt.conf.d/20auto-upgrades"
 check "docker daemon running"       "systemctl is-active --quiet docker"
-note  "claudelxc checkout present"  "test -d /opt/claudelxc/.git"
+note  "claudebox checkout present"  "test -d /opt/claudebox/.git"
 # Parse df once; an unreadable df is a "can't tell", not a failed box.
 DISK_PCT=$(df --output=pcent / 2>/dev/null | tail -1 | tr -dc 0-9)
 if [ -n "$DISK_PCT" ]; then

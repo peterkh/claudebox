@@ -1,5 +1,5 @@
 {
-  "_comment": "Managed keys/values that earlier claudelxc releases wrote into /root/.claude/settings.json and that are now wrong or obsolete. merge-settings.py strips these from a box's file BEFORE applying templates/settings.json, so a removal in the template actually reaches deployed boxes (the merge otherwise only ever adds). Dicts: list the keys to delete. Lists: list the exact items to drop.",
+  "_comment": "Managed keys/values that earlier releases (including claudelxc, the project this was forked from) wrote into /root/.claude/settings.json and that are now wrong or obsolete. merge-settings.py strips these from a box's file BEFORE applying templates/settings.json, so a removal in the template actually reaches deployed boxes (the merge otherwise only ever adds). Dicts: list the keys to delete. Lists: list the exact items to drop.",
   "env": [
     "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
     "MAX_THINKING_TOKENS",
@@ -17,7 +17,9 @@
       "Read(**/.credentials.json)",
       "Read(~/.claude/.credentials.json)",
       "Read(**/id_rsa)",
-      "Read(**/id_ed25519)"
+      "Read(**/id_ed25519)",
+      "Read(//etc/claudelxc/claude-token.env)",
+      "Edit(//etc/claudelxc/claude-token.env)"
     ]
   }
 }

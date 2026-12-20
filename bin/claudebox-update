@@ -1,31 +1,31 @@
 #!/usr/bin/env bash
-# claudelxc-update - the single maintenance command: bring EVERYTHING up to date
-# in one run. Runs nightly via /etc/cron.d/claudelxc, or on demand:
+# claudebox-update - the single maintenance command: bring EVERYTHING up to date
+# in one run. Runs nightly via /etc/cron.d/claudebox, or on demand:
 #
-#   claudelxc-update
+#   claudebox-update
 #
 # What it does, in order:
-#   1. claudelxc itself - pull the latest deploy logic from the tracked branch
+#   1. claudebox itself - pull the latest deploy logic from the tracked branch
 #      and re-run the idempotent converge. Converge also patches the OS
 #      (apt update + upgrade), so a self-update fully updates the box. This is
 #      what lets an improvement to the deployer reach a deployed box on its own.
 #   2. npm (latest), Claude Code (restarting Remote Control onto it).
 #   3. Toolchains: Rust, gopls, the global npm dev tools, Playwright + Chromium.
-#   4. A health check (claudelxc-doctor).
+#   4. A health check (claudebox-doctor).
 #
 # Deliberately NOT 'set -e': one component failing must not abort the rest or
 # truncate the log. Modeled on homelabhero's hh-update.
 set -uo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
-CONF=/etc/claudelxc/install.conf
-LOG=/var/log/claudelxc-update.log
+CONF=/etc/claudebox/install.conf
+LOG=/var/log/claudebox-update.log
 
 # One run at a time: a manual run on top of the nightly one would have two
 # converges fighting over apt and npm.
-exec 9>/run/claudelxc-update.lock
+exec 9>/run/claudebox-update.lock
 if ! flock -n 9; then
-  echo "claudelxc-update is already running (see $LOG)." >&2
+  echo "claudebox-update is already running (see $LOG)." >&2
   exit 1
 fi
 # From cron: log only. Run by hand: log AND show progress, so a 10-minute run
@@ -37,19 +37,19 @@ else
 fi
 
 echo "==================================================================="
-echo ">>> claudelxc-update starting: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+echo ">>> claudebox-update starting: $(date '+%Y-%m-%d %H:%M:%S %Z')"
 
 conf_get() { [ -f "$1" ] && awk -F= -v k="$2" '$1==k{sub(/^[^=]*=/,"");gsub(/^[ "]+|[ "]+$/,"");print;exit}' "$1"; }
 
-CHECKOUT="$(conf_get "$CONF" CHECKOUT)"; CHECKOUT="${CHECKOUT:-/opt/claudelxc}"
+CHECKOUT="$(conf_get "$CONF" CHECKOUT)"; CHECKOUT="${CHECKOUT:-/opt/claudebox}"
 BRANCH="$(conf_get "$CONF" BRANCH)";     BRANCH="${BRANCH:-stable}"
-REPO="$(conf_get "$CONF" REPO)";         REPO="${REPO:-https://github.com/peterkh/claudelxc.git}"
+REPO="$(conf_get "$CONF" REPO)";         REPO="${REPO:-https://github.com/peterkh/claudebox.git}"
 
-# --- 1. claudelxc itself: pull latest, then run the fresh converge. --------------
+# --- 1. claudebox itself: pull latest, then run the fresh converge. --------------
 # The converge is the single source of truth for in-container config; re-running
 # it lays down the newest settings/units/skills/tooling (managed files) while
 # leaving user state (creds, /project files) untouched.
-echo ">>> [1/5] claudelxc self-update (branch: $BRANCH)..."
+echo ">>> [1/5] claudebox self-update (branch: $BRANCH)..."
 if command -v git >/dev/null 2>&1; then
   if [ ! -d "$CHECKOUT/.git" ]; then
     echo "    checkout $CHECKOUT missing; cloning $REPO ($BRANCH)"
@@ -86,7 +86,7 @@ CLAUDE_BEFORE="$(readlink -f /root/.local/bin/claude 2>/dev/null)"
 if command -v claude >/dev/null 2>&1 && claude update; then
   echo "    Claude Code: $(claude --version 2>/dev/null || echo 'version unknown')"
 else
-  # Root install is intentional here. If this was run via `sudo claudelxc-update`,
+  # Root install is intentional here. If this was run via `sudo claudebox-update`,
   # the installer would stop on the sudo check without this opt-in (issue #8).
   curl -fsSL https://claude.ai/install.sh | CLAUDE_INSTALL_ALLOW_SUDO=1 bash || echo "    [WARN] Claude Code update failed"
 fi
@@ -124,9 +124,9 @@ python3 -m playwright install chromium >/dev/null 2>&1 || echo "    [WARN] Chrom
 # Docker socket mounted) pulled whatever each unpinned tag pointed at. Update
 # your own containers deliberately: docker compose pull && docker compose up -d
 echo ">>> [5/5] Health check..."
-if claudelxc-doctor; then
-  echo ">>> claudelxc-update finished OK: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+if claudebox-doctor; then
+  echo ">>> claudebox-update finished OK: $(date '+%Y-%m-%d %H:%M:%S %Z')"
 else
-  echo ">>> claudelxc-update finished WITH HEALTH-CHECK FAILURES: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+  echo ">>> claudebox-update finished WITH HEALTH-CHECK FAILURES: $(date '+%Y-%m-%d %H:%M:%S %Z')"
 fi
 echo ""

@@ -1,29 +1,29 @@
 #!/usr/bin/env bash
 # ============================================================================
-# claudelxc adopt - retrofit an EXISTING container into the self-updating fleet.
+# claudebox adopt - retrofit an EXISTING container into the self-updating fleet.
 #
 # For a box that was created by the old agentic.sh (or by hand) and is now
 # "frozen" — it has Claude Code but no nightly self-update, so improvements to
 # the deployer never reach it. Run this INSIDE that container as root:
 #
-#   bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudelxc/stable/adopt.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudebox/stable/adopt.sh)
 #
 # It does NOT recreate the container and does NOT touch your work. It only wires
 # the box into the fleet, then hands off to the normal idempotent converge:
-#   1. clone this repo into /opt/claudelxc
-#   2. record /etc/claudelxc/install.conf (REPO / BRANCH / CHECKOUT)
+#   1. clone this repo into /opt/claudebox
+#   2. record /etc/claudebox/install.conf (REPO / BRANCH / CHECKOUT)
 #   3. run guest/converge.sh once (installs the nightly updater + everything else)
 #
-# After this, /etc/cron.d/claudelxc self-updates the box from the tracked branch
+# After this, /etc/cron.d/claudebox self-updates the box from the tracked branch
 # every night — exactly like a freshly deployed box. Re-running adopt is safe.
 #
-# Overrides (env): CLAUDELXC_BRANCH (default: stable), CLAUDELXC_REPO.
+# Overrides (env): CLAUDEBOX_BRANCH (default: stable), CLAUDEBOX_REPO.
 # ============================================================================
 set -euo pipefail
 
-REPO="${CLAUDELXC_REPO:-https://github.com/peterkh/claudelxc.git}"
-BRANCH="${CLAUDELXC_BRANCH:-stable}"
-CHECKOUT=/opt/claudelxc
+REPO="${CLAUDEBOX_REPO:-https://github.com/peterkh/claudebox.git}"
+BRANCH="${CLAUDEBOX_BRANCH:-stable}"
+CHECKOUT=/opt/claudebox
 
 say() { echo ">>> $*"; }
 
@@ -38,16 +38,16 @@ if ! command -v git >/dev/null 2>&1; then
   apt-get update -qq && apt-get install -y -qq git
 fi
 
-say "Adopting this box into claudelxc (branch: $BRANCH)"
+say "Adopting this box into claudebox (branch: $BRANCH)"
 
 # ── Back up settings.json before converge first touches it ──────────────────
 # converge MERGES the managed keys into settings.json (your own plugins, rules,
 # statusLine, hooks survive), but keep a pre-adopt copy anyway so the exact
 # original is one `cp` away. (User state — creds, /project — is
 # never touched by converge, so it needs no backup.)
-if [ -f /root/.claude/settings.json ] && [ ! -f /root/.claude/settings.json.pre-claudelxc ]; then
-  cp -a /root/.claude/settings.json /root/.claude/settings.json.pre-claudelxc
-  say "Backed up existing settings.json -> settings.json.pre-claudelxc"
+if [ -f /root/.claude/settings.json ] && [ ! -f /root/.claude/settings.json.pre-claudebox ]; then
+  cp -a /root/.claude/settings.json /root/.claude/settings.json.pre-claudebox
+  say "Backed up existing settings.json -> settings.json.pre-claudebox"
 fi
 
 # ── Get the repo onto the box (clone fresh, or fast-forward an existing one) ──
@@ -62,9 +62,9 @@ else
 fi
 
 # ── Record what this box tracks (the nightly updater reads this) ─────────────
-mkdir -p /etc/claudelxc
-printf 'REPO=%s\nBRANCH=%s\nCHECKOUT=%s\n' "$REPO" "$BRANCH" "$CHECKOUT" > /etc/claudelxc/install.conf
-say "Wrote /etc/claudelxc/install.conf"
+mkdir -p /etc/claudebox
+printf 'REPO=%s\nBRANCH=%s\nCHECKOUT=%s\n' "$REPO" "$BRANCH" "$CHECKOUT" > /etc/claudebox/install.conf
+say "Wrote /etc/claudebox/install.conf"
 
 # ── Hand off to the idempotent converge (best-effort, like the updater) ──────
 # converge is 'set -uo pipefail' (not -e): one failing step warns but doesn't
@@ -75,16 +75,16 @@ say "Running converge (this installs the nightly updater + brings the box up to 
 crc=$?
 
 echo
-if command -v claudelxc-doctor >/dev/null 2>&1; then
+if command -v claudebox-doctor >/dev/null 2>&1; then
   say "Health check:"
-  claudelxc-doctor
+  claudebox-doctor
 fi
 
 echo
 if [ "$crc" -eq 0 ]; then
-  say "Adopted. This box now self-updates nightly from '$BRANCH' (see /etc/cron.d/claudelxc)."
-  say "Run 'claudelxc-update' any time to update on demand; 'claudelxc-doctor' to check health."
+  say "Adopted. This box now self-updates nightly from '$BRANCH' (see /etc/cron.d/claudebox)."
+  say "Run 'claudebox-update' any time to update on demand; 'claudebox-doctor' to check health."
 else
-  say "Converge reported errors (exit $crc). Review the output above and re-run 'claudelxc-update'."
+  say "Converge reported errors (exit $crc). Review the output above and re-run 'claudebox-update'."
 fi
 exit "$crc"
