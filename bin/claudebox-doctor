@@ -22,6 +22,7 @@ if command -v sudo >/dev/null 2>&1; then
 fi
 check "no Claude Code running as root" "! pgrep -u root -x claude"
 check "/project belongs to claude"  "[ \"\$(stat -c %U /project)\" = $CB_USER ]"
+check "CPU has SSE4.2 (Claude Code needs it; on the host: qm set <id> --cpu x86-64-v2-AES)" "grep -qw sse4_2 /proc/cpuinfo"
 check "claude binary present"       "test -x $CLAUDE_REAL"
 check "claude reports a version"    "as_claude $CLAUDE_REAL --version"
 check "settings.json is valid JSON" "python3 -m json.tool $SETTINGS"

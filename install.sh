@@ -860,8 +860,10 @@ create_vm() {
   local ipcfg="ip=dhcp"
   [[ "$VM_IP" == dhcp ]] || ipcfg="ip=$VM_IP,gw=$VM_GW"
   info "Creating VM $VM_ID..."
+  # CPU type: Proxmox's own default for new VMs. qm create's built-in default
+  # (kvm64) lacks SSE4.2, which Claude Code's runtime (Bun) requires.
   qm create "$VM_ID" --name "$VM_HOSTNAME" --tags claudebox \
-    --ostype l26 --machine q35 --cores "$VM_CORES" --memory "$VM_RAM" \
+    --ostype l26 --machine q35 --cpu x86-64-v2-AES --cores "$VM_CORES" --memory "$VM_RAM" \
     --scsihw virtio-scsi-single --net0 "virtio,bridge=$VM_BRIDGE,firewall=1" \
     --serial0 socket --vga serial0 --agent enabled=1 --onboot 1
   VM_CREATED=1

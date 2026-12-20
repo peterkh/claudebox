@@ -260,6 +260,11 @@ AA
 fi
 
 # ── Claude Code (native installer, as the claude user) ─────────────────────
+# Claude Code's runtime (Bun) needs SSE4.2. A VM made with qm create's
+# default CPU type (kvm64) doesn't have it, and the install then dies.
+if ! grep -qw sse4_2 /proc/cpuinfo; then
+  warn "this CPU has no SSE4.2, so Claude Code cannot run. On the Proxmox host: qm set <id> --cpu x86-64-v2-AES, then stop and start the VM"
+fi
 # Boxes from earlier releases ran Claude as root: move its login, settings,
 # plugins and skills to the claude user (paths inside plugin records too), and
 # remove root's install.
