@@ -10,7 +10,7 @@
 - **Languages**: Node.js (latest LTS), Python 3 (system default), Go (latest), Rust (latest)
 - **Package managers**: npm, pip (use --break-system-packages), cargo, go install
 - **Docker**: Docker Engine + Compose plugin, running and ready
-- **Web UI**: CloudCLI UI on port 3001 — chat, file explorer/editor, git, shell
+- **Access**: Remote Control from the Claude app (when enabled) and key-only SSH; there is no web UI
 - **Search tools**: ripgrep (rg), fd-find (fdfind), fzf
 - **Databases**: PostgreSQL client (psql), Redis client (redis-cli), SQLite3
 
@@ -20,7 +20,7 @@ Actions are auto-approved but pass through a background safety classifier that
 still blocks catastrophic commands (rm -rf /, rm -rf ~). A deny floor in
 ~/.claude/settings.json applies in every mode. Anywhere on the box it blocks
 reading .env files, SSH private keys (id_rsa, id_ed25519) and stored logins
-(.credentials.json, ~/.claude.json, the CloudCLI auth DB), and blocks editing
+(.credentials.json, ~/.claude.json, /etc/claudelxc/claude-token.env), and blocks editing
 the keys and logins; inside the working directory it also blocks *.pem files
 and anything under a secrets/ folder. Do not try to work around it.
 
@@ -46,9 +46,8 @@ it from an interactive shell.
 
 ## Docker Usage
 Docker compose files should go in /docker/<service-name>/docker-compose.yml.
-There is no always-on Watchtower daemon. Container images are refreshed one-shot
-by the nightly `claudelxc-update` run (or on demand: `claudelxc-update`), so give
-containers you want updated the usual `restart: unless-stopped`.
+Container images are never updated automatically. Pin image tags, and update
+deliberately with `docker compose pull && docker compose up -d`.
 All Docker containers in this LXC need `security_opt: [apparmor=unconfined]`.
 
 ## Conventions

@@ -11,13 +11,14 @@ StartLimitBurst=10
 Type=forking
 User=root
 Environment=HOME=/root
-# Same PATH as cloudcli.service, so sessions started from the Claude app can run go/cargo too.
+# Go and Rust live outside the default PATH (only root's interactive .bashrc adds
+# them), so set it here: sessions started from the Claude app can run go/cargo.
 Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/root/.local/bin:/root/.cargo/bin:/usr/local/go/bin
 WorkingDirectory=/project
 # Remote Control needs a FULL claude.ai login (`claude auth login`). A long-lived
 # token from `claude setup-token` is inference-only and is refused, so until a
 # full login exists this unit is skipped (not failed, no restart loop). It does
-# NOT read /etc/claudelxc/claude-token.env: that token is for the web UI only.
+# NOT read /etc/claudelxc/claude-token.env: that token is for your own `claude -p` apps.
 ExecCondition=/bin/sh -c '/root/.local/bin/claude auth status 2>/dev/null | grep -q "authMethod.: .claude.ai"'
 # A private tmux socket, so this never joins (or is killed with) another tmux
 # server on the box. Watch it with: tmux -L claude-rc attach   (detach: Ctrl-b d)

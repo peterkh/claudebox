@@ -1,7 +1,7 @@
 # claudelxc nightly auto-update. One command runs everything: claudelxc-update
 # pulls the latest claudelxc from the tracked branch (stable), re-runs the
 # idempotent converge to apply any provisioning changes, then refreshes the OS,
-# Claude Code, the CloudCLI UI, and container images, and finishes with a health
+# Claude Code and the toolchains, and finishes with a health
 # check. Output is appended to /var/log/claudelxc-update.log (tail it to see what
 # happened).
 #

@@ -14,8 +14,8 @@ check "claude reports a version"    "claude --version"
 check "settings.json is valid JSON" "python3 -m json.tool /root/.claude/settings.json"
 # Login: ask Claude Code itself. A credentials file on disk proves nothing (an
 # expired login leaves one behind). A full claude.ai login is what Remote
-# Control needs and it expires (about a month); a long-lived token in
-# /etc/claudelxc/claude-token.env keeps the web UI working regardless.
+# Control needs and it expires (about a month). A long-lived token in
+# /etc/claudelxc/claude-token.env serves only your own `claude -p` apps.
 AUTH_LINE="$(cd /project 2>/dev/null || cd /; env -u CLAUDE_CODE_OAUTH_TOKEN claude auth status 2>/dev/null | python3 -c '
 import json, sys, datetime
 try:
@@ -42,7 +42,7 @@ case "$AUTH_LINE" in
   full) echo "  OK   claude.ai login" ;;
   "token "*) echo "  WARN no claude.ai login, only a long-lived token: Remote Control is off ('claude auth login' to turn it on)" ;;
   none)
-    if [ -s "$TOKEN_FILE" ]; then echo "  WARN no claude.ai login (web UI uses the token in $TOKEN_FILE; Remote Control is off until 'claude auth login')"
+    if [ -s "$TOKEN_FILE" ]; then echo "  WARN no claude.ai login (only the token in $TOKEN_FILE): Remote Control needs 'claude auth login'"
     else echo "  WARN not logged in: run 'claude auth login'"; fi ;;
   *) echo "  WARN could not read the Claude login state" ;;
 esac
@@ -53,9 +53,21 @@ fi
 if systemctl is-enabled --quiet claude-remote-control 2>/dev/null; then
   if systemctl is-active --quiet claude-remote-control; then echo "  OK   Remote Control running (session named $(hostname))"
   else echo "  WARN Remote Control not running (needs a claude.ai login; see 'journalctl -u claude-remote-control')"; fi
+else
+  echo "  WARN Remote Control is off: 'systemctl enable --now claude-remote-control' to use the Claude app"
 fi
-check "cloudcli service active"     "systemctl is-active --quiet cloudcli"
-check "UI listening on :3001"       "ss -ltn | grep -q ':3001'"
+check "sshd refuses passwords"      "sshd -T 2>/dev/null | grep -qx 'passwordauthentication no'"
+note  "SSH key installed for root"  "test -s /root/.ssh/authorized_keys"
+if command -v tailscale >/dev/null 2>&1; then
+  note "Tailscale logged in, for remote SSH ('tailscale up' if WARN)" "tailscale status --json | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get(\"BackendState\") != \"Running\")'"
+  # Nothing should be published to the tailnet or the internet from this box.
+  check "nothing published by tailscale serve/funnel" "! tailscale serve status 2>/dev/null | grep -q 'http'"
+else
+  echo "  WARN Tailscale not installed: SSH works on the LAN only"
+fi
+# No web UI any more: a leftover CloudCLI would be a root terminal on the LAN.
+check "no CloudCLI web UI running"  "! systemctl is-active --quiet cloudcli && ! ss -ltn | grep -q ':3001 '"
+check "unattended security upgrades on" "grep -q 'Unattended-Upgrade \"1\"' /etc/apt/apt.conf.d/20auto-upgrades"
 check "docker daemon running"       "systemctl is-active --quiet docker"
 note  "claudelxc checkout present"  "test -d /opt/claudelxc/.git"
 # Parse df once; an unreadable df is a "can't tell", not a failed box.

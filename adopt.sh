@@ -6,7 +6,7 @@
 # "frozen" — it has Claude Code but no nightly self-update, so improvements to
 # the deployer never reach it. Run this INSIDE that container as root:
 #
-#   bash <(curl -fsSL https://raw.githubusercontent.com/serversathome/claudelxc/stable/adopt.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudelxc/stable/adopt.sh)
 #
 # It does NOT recreate the container and does NOT touch your work. It only wires
 # the box into the fleet, then hands off to the normal idempotent converge:
@@ -21,7 +21,7 @@
 # ============================================================================
 set -euo pipefail
 
-REPO="${CLAUDELXC_REPO:-https://github.com/serversathome/claudelxc.git}"
+REPO="${CLAUDELXC_REPO:-https://github.com/peterkh/claudelxc.git}"
 BRANCH="${CLAUDELXC_BRANCH:-stable}"
 CHECKOUT=/opt/claudelxc
 
@@ -43,7 +43,7 @@ say "Adopting this box into claudelxc (branch: $BRANCH)"
 # ── Back up settings.json before converge first touches it ──────────────────
 # converge MERGES the managed keys into settings.json (your own plugins, rules,
 # statusLine, hooks survive), but keep a pre-adopt copy anyway so the exact
-# original is one `cp` away. (User state — creds, /project, CloudCLI auth — is
+# original is one `cp` away. (User state — creds, /project — is
 # never touched by converge, so it needs no backup.)
 if [ -f /root/.claude/settings.json ] && [ ! -f /root/.claude/settings.json.pre-claudelxc ]; then
   cp -a /root/.claude/settings.json /root/.claude/settings.json.pre-claudelxc

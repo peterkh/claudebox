@@ -9,10 +9,9 @@
 #      and re-run the idempotent converge. Converge also patches the OS
 #      (apt update + upgrade), so a self-update fully updates the box. This is
 #      what lets an improvement to the deployer reach a deployed box on its own.
-#   2. npm (latest), Claude Code, CloudCLI UI (latest).
+#   2. npm (latest), Claude Code (restarting Remote Control onto it).
 #   3. Toolchains: Rust, gopls, the global npm dev tools, Playwright + Chromium.
-#   4. Container images (one-shot Watchtower).
-#   5. A health check (claudelxc-doctor).
+#   4. A health check (claudelxc-doctor).
 #
 # Deliberately NOT 'set -e': one component failing must not abort the rest or
 # truncate the log. Modeled on homelabhero's hh-update.
@@ -44,13 +43,13 @@ conf_get() { [ -f "$1" ] && awk -F= -v k="$2" '$1==k{sub(/^[^=]*=/,"");gsub(/^[ 
 
 CHECKOUT="$(conf_get "$CONF" CHECKOUT)"; CHECKOUT="${CHECKOUT:-/opt/claudelxc}"
 BRANCH="$(conf_get "$CONF" BRANCH)";     BRANCH="${BRANCH:-stable}"
-REPO="$(conf_get "$CONF" REPO)";         REPO="${REPO:-https://github.com/serversathome/claudelxc.git}"
+REPO="$(conf_get "$CONF" REPO)";         REPO="${REPO:-https://github.com/peterkh/claudelxc.git}"
 
 # --- 1. claudelxc itself: pull latest, then run the fresh converge. --------------
 # The converge is the single source of truth for in-container config; re-running
 # it lays down the newest settings/units/skills/tooling (managed files) while
-# leaving user state (creds, CloudCLI login, /project files) untouched.
-echo ">>> [1/6] claudelxc self-update (branch: $BRANCH)..."
+# leaving user state (creds, /project files) untouched.
+echo ">>> [1/5] claudelxc self-update (branch: $BRANCH)..."
 if command -v git >/dev/null 2>&1; then
   if [ ! -d "$CHECKOUT/.git" ]; then
     echo "    checkout $CHECKOUT missing; cloning $REPO ($BRANCH)"
@@ -75,17 +74,10 @@ else
   echo "    [WARN] $CHECKOUT/guest/converge.sh not found; skipping converge"
 fi
 
-echo ">>> [2/6] npm (latest)..."
+echo ">>> [2/5] npm (latest)..."
 npm install -g --no-fund --no-audit --loglevel=error npm@latest || echo "    [WARN] npm self-update failed"
-# The npm upgrade above may be what first crosses a box into npm 12+, whose new
-# allowlist blocks dependencies' install scripts — which stops CloudCLI's native
-# modules (better-sqlite3/node-pty/bcrypt) from compiling on the reinstall below,
-# leaving the service crash-looping with ":3001 down". Re-apply the allowlist
-# NOW, in the same run, so the reinstall builds cleanly. Same four packages as
-# converge. (Persisted to /root/.npmrc.)
-npm config set "allow-scripts=@cloudcli-ai/cloudcli,bcrypt,better-sqlite3,node-pty" --location=user 2>/dev/null || true
 
-echo ">>> [3/6] Claude Code + CloudCLI UI..."
+echo ">>> [3/5] Claude Code..."
 CLAUDE_BEFORE="$(readlink -f /root/.local/bin/claude 2>/dev/null)"
 # `claude update` is the documented manual update path for a native install
 # (DISABLE_AUTOUPDATER only stops the background check; it honors the
@@ -98,22 +90,6 @@ else
   # the installer would stop on the sudo check without this opt-in (issue #8).
   curl -fsSL https://claude.ai/install.sh | CLAUDE_INSTALL_ALLOW_SUDO=1 bash || echo "    [WARN] Claude Code update failed"
 fi
-npm install -g --no-fund --no-audit --loglevel=error @cloudcli-ai/cloudcli@latest || echo "    [WARN] CloudCLI UI update failed"
-# Self-heal: if the reinstall left the native addon uncompiled (npm-12 allowlist,
-# or a partial upgrade), rebuild it before restart — otherwise cloudcli crash-loops
-# and nothing binds :3001. Same guard converge uses; no-op once the binding exists.
-CCUI_PKG="$(npm root -g 2>/dev/null)/@cloudcli-ai/cloudcli"
-if [ -d "$CCUI_PKG/node_modules/better-sqlite3" ] && \
-   ! ls "$CCUI_PKG/node_modules/better-sqlite3/build/Release/"*.node >/dev/null 2>&1; then
-  echo "    rebuilding CloudCLI native modules (better-sqlite3/node-pty/bcrypt)"
-  ( cd "$CCUI_PKG" && npm rebuild >/dev/null 2>&1 ) || echo "    [WARN] CloudCLI native rebuild failed"
-fi
-if systemctl list-unit-files cloudcli.service >/dev/null 2>&1 &&
-   systemctl cat cloudcli.service >/dev/null 2>&1; then
-  systemctl restart cloudcli || echo "    [WARN] cloudcli restart failed (see 'journalctl -u cloudcli')"
-else
-  echo "    [WARN] cloudcli.service not installed; skipping restart"
-fi
 
 # Remote Control keeps running the Claude Code it started with, so move it to
 # the new one, but only when the version actually changed: a restart ends the
@@ -124,7 +100,7 @@ if [ -n "$CLAUDE_BEFORE" ] && [ "$(readlink -f /root/.local/bin/claude 2>/dev/nu
   systemctl restart claude-remote-control || echo "    [WARN] claude-remote-control restart failed (see 'journalctl -u claude-remote-control')"
 fi
 
-echo ">>> [4/6] Toolchains (Rust, gopls, npm dev tools, Playwright)..."
+echo ">>> [4/5] Toolchains (Rust, gopls, npm dev tools, Playwright)..."
 # converge installs these when missing (and keeps Go itself current); this is
 # what moves them forward afterwards. Each one is independent and best-effort.
 if [ -x /root/.cargo/bin/rustup ]; then
@@ -136,31 +112,18 @@ if [ -x /usr/local/go/bin/go ]; then
 fi
 npm install -g --no-fund --no-audit --loglevel=error \
   typescript@latest ts-node@latest eslint@latest prettier@latest \
-  typescript-language-server@latest pyright@latest playwright@latest \
+  typescript-language-server@latest pyright@latest \
   || echo "    [WARN] npm dev tools update failed"
 python3 -m pip install --break-system-packages -q --upgrade playwright \
   || echo "    [WARN] Python Playwright update failed"
-# A new Playwright wants its own Chromium build; both commands do nothing when
-# the right one is already in the cache.
+# A new Playwright wants its own Chromium build; this does nothing when the
+# right one is already in the cache.
 python3 -m playwright install chromium >/dev/null 2>&1 || echo "    [WARN] Chromium refresh (Python Playwright) failed"
-PW_NODE="$(npm prefix -g 2>/dev/null)/bin/playwright"
-if [ -x "$PW_NODE" ]; then
-  "$PW_NODE" install chromium >/dev/null 2>&1 || echo "    [WARN] Chromium refresh (Node Playwright) failed"
-fi
 
-echo ">>> [5/6] Docker images (one-shot Watchtower)..."
-if command -v docker >/dev/null 2>&1 && [ -n "$(docker ps -q 2>/dev/null)" ]; then
-  # nickfedor/watchtower is the maintained fork. The original containrrr image
-  # was abandoned in 2023 and speaks a Docker API version that Docker 29+
-  # refuses ("client version 1.25 is too old"), so it updated nothing.
-  docker run --rm -v /var/run/docker.sock:/var/run/docker.sock \
-    nickfedor/watchtower --run-once --cleanup \
-    || echo "    [WARN] Watchtower one-shot run failed"
-else
-  echo "    (no running containers; skipped)"
-fi
-
-echo ">>> [6/6] Health check..."
+# Container images are NOT auto-updated: a nightly Watchtower run (with the
+# Docker socket mounted) pulled whatever each unpinned tag pointed at. Update
+# your own containers deliberately: docker compose pull && docker compose up -d
+echo ">>> [5/5] Health check..."
 if claudelxc-doctor; then
   echo ">>> claudelxc-update finished OK: $(date '+%Y-%m-%d %H:%M:%S %Z')"
 else

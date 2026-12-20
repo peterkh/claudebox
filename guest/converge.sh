@@ -7,7 +7,6 @@
 # MANAGED config (settings, systemd unit, skills, update tooling) and installs
 # anything missing, while never touching USER STATE:
 #   - /root/.claude/.credentials.json      (Claude login)
-#   - /root/.cloudcli/auth.db              (CloudCLI UI login)
 #   - files under /project                 (your work, incl. an edited CLAUDE.md)
 #
 # Deliberately NOT 'set -e': one step failing must not abort the rest (a browser
@@ -26,7 +25,6 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TEMPLATES="$REPO_DIR/templates"
 BINDIR="$REPO_DIR/bin"
 NPM_QUIET=(--no-fund --no-audit --loglevel=error)
-NPM_ALLOW_SCRIPTS="@cloudcli-ai/cloudcli,bcrypt,better-sqlite3,node-pty"
 
 log()  { echo ">>> $*"; }
 # Every apt call goes through here. Unattended runs must never stop at a
@@ -88,8 +86,18 @@ apt_get install -y -qq \
   postgresql-client redis-tools \
   || warn "some base packages failed to install"
 
+# ── Daily security patches, independent of claudelxc-update ─────────────────
+# The nightly update also upgrades everything, but if it breaks (or is turned
+# off), Ubuntu's own security updates must still land.
+apt_get install -y -qq unattended-upgrades || warn "unattended-upgrades install failed"
+cat > /etc/apt/apt.conf.d/20auto-upgrades <<'APT'
+// Managed by claudelxc.
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT
+
 # ── Node.js (latest LTS) ────────────────────────────────────────────────────
-# CloudCLI needs Node 22+; an older node already on the box (pulled in as a
+# Node 22+ (current LTS); an older node already on the box (pulled in as a
 # dependency, or from a previous release's apt repo) has to be replaced, not
 # just left alone — `command -v node` alone would silently accept Node 18.
 NODE_MAJOR=0
@@ -105,17 +113,11 @@ if [ "$NODE_MAJOR" -lt 22 ]; then
 fi
 if command -v node >/dev/null 2>&1; then
   echo "    Node.js $(node --version 2>/dev/null) / npm $(npm --version 2>/dev/null)"
-  # npm 12+ blocks dependencies' install scripts unless the package is on an
-  # allowlist, which breaks native modules (CloudCLI's better-sqlite3/node-pty/
-  # bcrypt never compile → the service crash-loops with "Could not locate the
-  # bindings file" and nothing binds :3001). Allow exactly the four packages
-  # npm reports as blocked when installing CloudCLI, rather than every script
-  # of every package (the dangerously-allow-all-scripts switch older releases
-  # set, removed here). Persisted in /root/.npmrc, so it also covers the
-  # updater's cloudcli@latest upgrades. If a CloudCLI release adds a native
-  # dependency, npm names it in a "scripts blocked" warning: add it here.
+  # npm 12+ blocks dependencies' install scripts by default. Keep it that way:
+  # drop the switch older releases set to allow every package's scripts, and
+  # the CloudCLI allowlist that replaced it (no native modules are needed now).
   npm config delete dangerously-allow-all-scripts 2>/dev/null || true
-  npm config set "allow-scripts=$NPM_ALLOW_SCRIPTS" --location=user 2>/dev/null || true
+  npm config delete allow-scripts --location=user 2>/dev/null || true
   # Global dev tools — install only if absent (claudelxc-update keeps them current).
   command -v prettier >/dev/null 2>&1 || \
     npm install -g "${NPM_QUIET[@]}" typescript ts-node eslint prettier || warn "global npm tools failed"
@@ -273,7 +275,7 @@ done
 # ── Language servers for the *-lsp plugins ──────────────────────────────────
 # The LSP plugins are thin: they shell out to these binaries via PATH and do NOT
 # install them. Put each on the npm global bin, /usr/local/bin, or /usr/bin (apt)
-# — all on the cloudcli.service PATH — so the web-UI's Claude finds them too.
+# — all on the claude-remote-control.service PATH — so Remote Control sessions find them too.
 # Guarded so nightly runs don't reinstall.
 log "Ensuring language servers for the LSP plugins"
 command -v typescript-language-server >/dev/null 2>&1 || \
@@ -308,7 +310,7 @@ else
 fi
 rm -rf "$SKILLS_TMP"
 
-# ── Playwright (Python for the skill; Node global for CloudCLI Browser) ─────
+# ── Playwright (Python, for the webapp-testing skill) ────────────────────────
 # Playwright supports Ubuntu 26.04 natively since 1.61 (microsoft/playwright#40117
 # is closed), so the old PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24.04-x64 hack
 # is gone. Scrub it from /etc/environment on boxes that got it from an earlier
@@ -322,10 +324,6 @@ if ! python3 -m pip show playwright >/dev/null 2>&1; then
   log "Installing Python Playwright (webapp-testing skill)"
   python3 -m pip install --break-system-packages -q playwright \
     || warn "pip install playwright failed"
-fi
-if ! command -v playwright >/dev/null 2>&1 && ! npm ls -g playwright >/dev/null 2>&1; then
-  log "Installing global Node Playwright (CloudCLI Browser feature)"
-  npm install -g "${NPM_QUIET[@]}" playwright || warn "global Playwright install failed"
 fi
 if ! ls -d /root/.cache/ms-playwright/chromium-* >/dev/null 2>&1; then
   log "Downloading Chromium"
@@ -349,16 +347,23 @@ fi
 # with PasswordAuthentication no) silently outranks any edit to the main file.
 # Own a drop-in that sorts first instead, and keep the main-file edit for images
 # that predate the Include.
-log "Configuring sshd (root login + password auth)"
-sed -i "s/^#*PermitRootLogin.*/PermitRootLogin yes/" /etc/ssh/sshd_config
-sed -i "s/^#*PasswordAuthentication.*/PasswordAuthentication yes/" /etc/ssh/sshd_config
+# Key-only: passwords are never accepted over SSH, for root or anyone else. The
+# root password still works on the Proxmox console, which is the way back in if
+# no key is installed.
+log "Configuring sshd (key-only, no passwords)"
+sed -i "s/^#*PermitRootLogin.*/PermitRootLogin prohibit-password/" /etc/ssh/sshd_config
+sed -i "s/^#*PasswordAuthentication.*/PasswordAuthentication no/" /etc/ssh/sshd_config
+sed -i "s/^#*KbdInteractiveAuthentication.*/KbdInteractiveAuthentication no/" /etc/ssh/sshd_config
 if grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' /etc/ssh/sshd_config; then
   mkdir -p /etc/ssh/sshd_config.d
   cat > /etc/ssh/sshd_config.d/00-claudelxc.conf <<'SSHD'
 # Managed by claudelxc. Sorts before any other drop-in, and sshd keeps the first
 # value it sees, so these win over cloud-init's defaults.
-PermitRootLogin yes
-PasswordAuthentication yes
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+MaxAuthTries 3
 SSHD
   chmod 0644 /etc/ssh/sshd_config.d/00-claudelxc.conf
 fi
@@ -368,6 +373,9 @@ if sshd -t 2>/dev/null || /usr/sbin/sshd -t 2>/dev/null; then
   systemctl restart ssh || warn "ssh restart failed (check 'journalctl -u ssh')"
 else
   warn "sshd config test failed; leaving the running sshd untouched"
+fi
+if [ ! -s /root/.ssh/authorized_keys ]; then
+  warn "no SSH key in /root/.ssh/authorized_keys: SSH logins are impossible until you add one (use the Proxmox console)"
 fi
 
 # ── Shell environment (MANAGED BLOCK — replaced, never duplicated) ──────────
@@ -400,63 +408,64 @@ git config --global init.defaultBranch main
 git config --global core.editor nano
 git config --global pull.rebase false
 
-# ── CloudCLI UI ─────────────────────────────────────────────────────────────
-if ! command -v cloudcli >/dev/null 2>&1; then
-  log "Installing CloudCLI UI"
-  npm install -g "${NPM_QUIET[@]}" @cloudcli-ai/cloudcli \
-    || warn "CloudCLI UI install failed (needs Node 22+ and build tools for node-pty)"
-fi
-CCUI_BIN="$(command -v cloudcli || echo "$(npm prefix -g 2>/dev/null)/bin/cloudcli")"
-[ -x "$CCUI_BIN" ] || warn "cloudcli binary not found at '$CCUI_BIN' — the web UI on :3001 will not start"
-mkdir -p /root/.cloudcli
-echo "    CloudCLI UI: $("$CCUI_BIN" version 2>/dev/null || echo 'version unknown')"
-
-# Self-heal native modules: if CloudCLI's better-sqlite3 addon isn't compiled
-# (e.g. it was installed under npm 12 before scripts were allowed, or an upgrade
-# didn't rebuild), recompile — otherwise the service crash-loops and :3001 stays
-# down. No-op once the binding is present, so it's cheap on a healthy re-converge.
-CCUI_PKG="$(npm root -g 2>/dev/null)/@cloudcli-ai/cloudcli"
-if [ -d "$CCUI_PKG/node_modules/better-sqlite3" ] && \
-   ! ls "$CCUI_PKG/node_modules/better-sqlite3/build/Release/"*.node >/dev/null 2>&1; then
-  log "Rebuilding CloudCLI native modules (better-sqlite3/node-pty/bcrypt)"
-  ( cd "$CCUI_PKG" && npm rebuild >/dev/null 2>&1 ) || warn "CloudCLI native rebuild failed"
-fi
-
-# systemd unit (MANAGED) — write from template, reload+restart only on change so
-# we don't drop live UI sessions on an unchanged nightly run.
-log "Applying cloudcli.service unit"
-NEW_UNIT="$(mktemp)"
-sed "s#@CCUI_BIN@#${CCUI_BIN}#g" "$TEMPLATES/cloudcli.service" > "$NEW_UNIT"
-if ! cmp -s "$NEW_UNIT" /etc/systemd/system/cloudcli.service 2>/dev/null; then
-  install -m 0644 "$NEW_UNIT" /etc/systemd/system/cloudcli.service
+# ── No web UI: remove CloudCLI from boxes that had it ───────────────────────
+# Access is Remote Control (Claude app) plus key-only SSH. CloudCLI was a web
+# app with a root terminal, reinstalled from npm @latest every night with
+# install scripts allowed; boxes from earlier releases have it, so take it off.
+# Its login database (/root/.cloudcli) is user state and is left in place.
+if [ -e /etc/systemd/system/cloudcli.service ] || command -v cloudcli >/dev/null 2>&1; then
+  log "Removing the CloudCLI web UI (replaced by Remote Control + SSH)"
+  systemctl disable --now cloudcli >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/cloudcli.service
   systemctl daemon-reload
-  UNIT_CHANGED=1
-fi
-rm -f "$NEW_UNIT"
-systemctl enable cloudcli >/dev/null 2>&1 || true
-if [ "${UNIT_CHANGED:-0}" = 1 ]; then
-  systemctl restart cloudcli || warn "cloudcli restart failed (check 'journalctl -u cloudcli')"
-else
-  systemctl is-active --quiet cloudcli || systemctl start cloudcli || warn "cloudcli failed to start"
+  npm uninstall -g "${NPM_QUIET[@]}" @cloudcli-ai/cloudcli >/dev/null 2>&1 || warn "could not uninstall CloudCLI"
 fi
 
-# ── Remote Control (MANAGED) ────────────────────────────────────────────────
-# Keeps a Remote Control session, named after the container's hostname, open in
-# the Claude app across reboots. Skipped by the unit itself until a full
-# `claude auth login` exists, so this is harmless on a box that has none.
+# ── Tailscale: remote SSH without opening a port ────────────────────────────
+# Joins the box to your tailnet so `ssh root@<hostname>` works from anywhere,
+# with the same key-only sshd as on the LAN. Deliberately NOT Tailscale SSH
+# (`--ssh`): that would let a tailnet identity stand in for the SSH key.
+# Nothing is published with `tailscale serve`/`funnel`. Installed from
+# Tailscale's signed apt repo (no curl | sh).
+if ! command -v tailscale >/dev/null 2>&1; then
+  log "Installing Tailscale (signed apt repo)"
+  TS_CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME:-}")"
+  if [ -n "$TS_CODENAME" ] \
+     && curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/${TS_CODENAME}.noarmor.gpg" -o /usr/share/keyrings/tailscale-archive-keyring.gpg \
+     && curl -fsSL "https://pkgs.tailscale.com/stable/ubuntu/${TS_CODENAME}.tailscale-keyring.list" -o /etc/apt/sources.list.d/tailscale.list; then
+    apt_get update -qq && apt_get install -y -qq tailscale || warn "Tailscale install failed"
+  else
+    rm -f /etc/apt/sources.list.d/tailscale.list
+    warn "Tailscale has no apt repo for '${TS_CODENAME:-unknown}' (yet); SSH works on the LAN only"
+  fi
+fi
+if command -v tailscale >/dev/null 2>&1; then
+  systemctl enable --now tailscaled >/dev/null 2>&1 || true
+  ts_running() { tailscale status --json 2>/dev/null | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin).get("BackendState") != "Running")' 2>/dev/null; }
+  # A one-time auth key dropped by the installer joins the tailnet unattended,
+  # then is destroyed. Without one: run `tailscale up` once yourself.
+  TS_KEY=/etc/claudelxc/tailscale-authkey
+  if ! ts_running && [ -s "$TS_KEY" ]; then
+    log "Joining the tailnet with the provided auth key"
+    tailscale up --auth-key="file:$TS_KEY" --hostname="$(hostname)" || warn "tailscale up failed"
+  fi
+  [ -e "$TS_KEY" ] && { shred -u "$TS_KEY" 2>/dev/null || rm -f "$TS_KEY"; }
+  ts_running || warn "Tailscale is not logged in: run 'tailscale up' once for remote SSH"
+fi
+
+# ── Remote Control (MANAGED, opt-in) ────────────────────────────────────────
+# Keeps a Remote Control session, named after the host, open in the Claude app
+# across reboots: anyone signed in to your Claude account can then drive this
+# box as root from anywhere. So it is installed but OFF; turn it on yourself:
+#   systemctl enable --now claude-remote-control
 # Restarted only when the unit changes, because a restart ends open sessions.
-log "Applying claude-remote-control.service unit"
+log "Applying claude-remote-control.service unit (opt-in, not enabled here)"
 RC_CHANGED=0
-RC_NEW=0
-[ -e /etc/systemd/system/claude-remote-control.service ] || RC_NEW=1
 if ! cmp -s "$TEMPLATES/claude-remote-control.service" /etc/systemd/system/claude-remote-control.service 2>/dev/null; then
   install -m 0644 "$TEMPLATES/claude-remote-control.service" /etc/systemd/system/claude-remote-control.service
   systemctl daemon-reload
   RC_CHANGED=1
 fi
-# Enabled once, on first install: `systemctl disable claude-remote-control`
-# is the user's off switch and must survive every later converge.
-[ "$RC_NEW" = 1 ] && { systemctl enable claude-remote-control >/dev/null 2>&1 || true; }
 if systemctl is-enabled --quiet claude-remote-control 2>/dev/null; then
   if [ "$RC_CHANGED" = 1 ] && systemctl is-active --quiet claude-remote-control; then
     systemctl restart claude-remote-control || warn "claude-remote-control restart failed (check 'journalctl -u claude-remote-control')"
@@ -465,7 +474,11 @@ if systemctl is-enabled --quiet claude-remote-control 2>/dev/null; then
     systemctl is-active --quiet claude-remote-control || systemctl start claude-remote-control >/dev/null 2>&1 || true
   fi
 fi
+# /etc/claudelxc can hold a year-long Claude token (and, briefly, a Tailscale auth key):
+# root-only, whatever mode a hand-made file was created with.
 mkdir -p /etc/claudelxc
+chmod 0700 /etc/claudelxc
+[ -e /etc/claudelxc/claude-token.env ] && chmod 0600 /etc/claudelxc/claude-token.env
 
 # ── Update tooling (MANAGED — copied from the repo each converge) ───────────
 log "Installing update tooling (claudelxc-update / claudelxc-doctor)"

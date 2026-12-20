@@ -5,7 +5,7 @@
 # then hands it over to an idempotent converge that also self-updates nightly.
 #
 # Run on your Proxmox host:
-#   bash <(curl -fsSL https://raw.githubusercontent.com/serversathome/claudelxc/stable/install.sh)
+#   bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudelxc/stable/install.sh)
 #
 # Env overrides (advanced):
 #   CLAUDELXC_REPO   git URL to clone into the box   (default: this repo)
@@ -13,12 +13,12 @@
 #   CLAUDELXC_TUI=0  plain questions instead of the full-screen form
 #                    (same as running with --plain)
 #
-# GitHub: https://github.com/serversathome/claudelxc
+# GitHub: https://github.com/peterkh/claudelxc
 # ============================================================================
 
 set -Eeuo pipefail
 
-REPO="${CLAUDELXC_REPO:-https://github.com/serversathome/claudelxc.git}"
+REPO="${CLAUDELXC_REPO:-https://github.com/peterkh/claudelxc.git}"
 BRANCH="${CLAUDELXC_BRANCH:-stable}"
 CHECKOUT="/opt/claudelxc"
 
@@ -31,7 +31,7 @@ warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
 error()   { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
 
 # Never die silently: any command that trips `set -e` says so, with a line number.
-trap 'rc=$?; echo -e "\n${RED}[ERROR]${NC} install.sh aborted at line ${LINENO} (exit ${rc}).\n        Please report this with the output above: https://github.com/serversathome/claudelxc/issues" >&2' ERR
+trap 'rc=$?; echo -e "\n${RED}[ERROR]${NC} install.sh aborted at line ${LINENO} (exit ${rc}).\n        Please report this with the output above: https://github.com/peterkh/claudelxc/issues" >&2' ERR
 
 header() {
   echo ""
@@ -48,7 +48,7 @@ preflight() {
   command -v pveam &>/dev/null || error "pveam not found. Are you running this on a Proxmox host?"
   [[ -t 0 ]] || error "This installer is interactive but stdin is not a terminal.
         Use process substitution rather than a pipe:
-          bash <(curl -fsSL https://raw.githubusercontent.com/serversathome/claudelxc/stable/install.sh)"
+          bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudelxc/stable/install.sh)"
 }
 
 # ── Host discovery helpers ──────────────────────────────────────────────────
@@ -846,8 +846,8 @@ write_notes() {
   notes=$(cat <<'EOF'
 # 🤖 Claude Code Container
 
-**Web UI (CloudCLI UI):** http://__IP__:3001 — _create a login on first visit_
-**SSH:** `ssh root@__IP__`   |   **Console:** `pct enter __CTID__`
+**SSH (key only):** `ssh root@__IP__`   |   **Console:** `pct enter __CTID__`
+**Phone:** `claude auth login`, then `systemctl enable --now claude-remote-control`, then open the Claude app
 
 ## Start Claude Code
 Log in, then run `claude` (the shell auto-cd's to `/project`).
@@ -860,7 +860,7 @@ Log in, then run `claude` (the shell auto-cd's to `/project`).
 - Auto-runs daily at 4 AM, container time. (Delete `/etc/cron.d/claudelxc` to disable.)
 
 ## Service & config
-- `systemctl status cloudcli` — the Web UI service (`journalctl -u cloudcli` for logs)
+- `systemctl status claude-remote-control` — Remote Control (off until you enable it)
 - Permissions: **auto mode** + secret deny-floor — `/root/.claude/settings.json`
 - Deploy source of truth: `/opt/claudelxc` (git checkout)
 
@@ -893,7 +893,7 @@ print_summary() {
   echo -e "  ${BOLD}Connect:${NC}"
   echo -e "    Console: ${CYAN}pct enter $CT_ID${NC}"
   [[ -n "${ct_ip:-}" ]] && echo -e "    SSH:     ${CYAN}ssh root@${ct_ip}${NC}"
-  [[ -n "${ct_ip:-}" ]] && echo -e "    Web UI:  ${CYAN}http://${ct_ip}:3001${NC} (CloudCLI UI — create a login on first visit)"
+  echo -e "    Phone:   ${CYAN}claude auth login${NC}, then ${CYAN}systemctl enable --now claude-remote-control${NC} (in the box)"
   echo ""
   echo -e "  ${BOLD}Start Claude Code:${NC} ${CYAN}claude${NC}  (shell auto-cd's to /project)"
   echo -e "  ${BOLD}Permissions:${NC} Auto mode (classifier-guarded) + deny floor for secrets"
