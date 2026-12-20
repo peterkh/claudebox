@@ -435,8 +435,24 @@ fixsize() {
   read -rs -d R -t 1 esc rows cols < /dev/tty || return 0
   [[ "$rows" =~ ^[0-9]+$ && "$cols" =~ ^[0-9]+$ ]] && stty rows "$rows" cols "$cols"
 }
+# systemd (/etc/profile.d/80-systemd-osc-context.sh) tags every prompt and
+# command with OSC 3008 escape sequences. Terminals that don't know them, like
+# the Proxmox console, print them as text (";type=shell;machineid=...;cwd=...").
+# Drop its two hooks on console logins; SSH sessions keep them.
+nosystemdosc() {
+  local c keep=()
+  if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+    for c in "${PROMPT_COMMAND[@]}"; do
+      [[ "$c" == __systemd_osc_context_precmdline ]] || keep+=("$c")
+    done
+    PROMPT_COMMAND=("${keep[@]}")
+  fi
+  PS0=${PS0//'$(__systemd_osc_context_ps0)'/}
+  unset systemd_osc_context_cmd_id
+}
 case "$(tty 2>/dev/null)" in
-  /dev/ttyS*) export TERM=xterm-256color; fixsize ;;
+  /dev/ttyS*) export TERM=xterm-256color; nosystemdosc; fixsize ;;
+  /dev/tty[0-9]*) nosystemdosc ;;
 esac
 # A clear prompt: red user@host for root, blue working directory.
 PS1='\[\033[1;31m\]\u@\h\[\033[0m\]:\[\033[1;34m\]\w\[\033[0m\]\$ '
