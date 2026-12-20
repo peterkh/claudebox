@@ -2,7 +2,7 @@
 
 **Turn a Proxmox host into a fully provisioned, self-updating Claude Code box — with one command.**
 
-`claudebox` builds an Ubuntu 26.04 LXC running [Claude Code](https://claude.ai/code) in
+`claudebox` builds an Ubuntu 26.04 **VM** running [Claude Code](https://claude.ai/code) in
 permission **auto mode** on top of a full dev toolchain, that you drive from the Claude app on
 your phone (Remote Control) or over key-only SSH — and then keeps the whole thing up to date on
 its own. There is deliberately no web UI.
@@ -19,12 +19,25 @@ Run on your **Proxmox host**, as root:
 bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudebox/stable/install.sh)
 ```
 
-Check the settings on one screen (container ID, CPU/RAM/disk, storage, bridge, network): pick one
-with the arrow keys and Enter to change it, then **Create**. Storage and bridge are picked from what
-your host actually has, with each storage's free space, and anything that won't work (an ID in use,
-a disk too big for the storage) is flagged before anything is created. A few minutes later the
-box is up. SSH in with your key, then [log in and turn on Remote Control](#remote-control-from-your-phone)
-to drive it from the Claude app.
+Check the settings on one screen (VM ID, CPU/RAM/disk, storage, bridge, network, your SSH key,
+an optional Tailscale key, Remote Control on or off): pick one with the arrow keys and Enter to
+change it, then **Create**. Storage and bridge are picked from what your host actually has, and
+anything that won't work (an ID in use, a disk too big for the storage, no SSH key) is flagged
+before anything is created. Then the installer:
+
+1. downloads Ubuntu's 26.04 cloud image, and uses it only if its checksum matches a `SHA256SUMS`
+   signed by Ubuntu's cloud image key (fingerprint pinned in `install.sh`);
+2. creates the VM, with a cloud-init config holding only the hostname and your SSH public key;
+3. writes a Proxmox firewall for the VM (inbound SSH, ping and Tailscale only; it applies when
+   the datacenter firewall is on);
+4. boots it, and finishes the setup through the QEMU guest agent: the root password and the
+   Tailscale key go in over the agent's stdin, never into a config file on the host.
+
+A few minutes later the box is up. SSH in with your key, then
+[log in and turn on Remote Control](#remote-control-from-your-phone) to drive it from the Claude app.
+
+You need a storage with the **snippets** content type for the cloud-init config; if none has it,
+the installer offers to add it to `local`.
 
 Prefer plain one-by-one questions? Add `--plain`:
 `bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudebox/stable/install.sh) --plain`
@@ -65,30 +78,35 @@ Update log: `/var/log/claudebox-update.log`. To turn nightly updates off, delete
 `/etc/cron.d/claudebox`. Updates run at 4 AM in the box's timezone, which starts as
 America/New_York; change it with `timedatectl set-timezone <zone>` and it stays changed.
 
-## Already have an older box?
+## Moving from an LXC box
 
-If you have a Claude Code box built with upstream `claudelxc`, an earlier version of this
-script or the old `agentic.sh`, adopt it instead of rebuilding. A `claudelxc` box would
-otherwise keep pulling upstream's code every night; adopting removes its cron job, commands
-and checkout, and keeps your Claude token and timezone. Run this **inside that container**, as root:
+An LXC box from upstream `claudelxc` is a privileged container: root inside it is close to root
+on your Proxmox host. Don't convert it; build a new VM and move your work across:
+
+1. Run the installer above to build the VM.
+2. Copy your work: `rsync -a root@<old-box>:/project/ /project/` from inside the new VM (or
+   via your Mac), plus anything else you keep outside `/project`.
+3. Log in to Claude in the new VM (`claude auth login`). Don't copy credentials across.
+4. Stop the old container, keep it a little while, then remove it: `pct destroy <id> --purge`.
+
+### Adopting a box in place
+
+`adopt.sh` still brings an existing box (LXC or VM) up to this repo's spec without rebuilding it,
+and removes upstream `claudelxc`'s cron job, commands and checkout so the box stops running
+upstream's code every night. It cannot make a privileged LXC safe, so use it only as a stopgap
+on the way to a VM. Inside the box, as root:
 
 ```bash
 bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudebox/stable/adopt.sh)
 ```
 
-It brings the box fully up to spec (installs the nightly updater and anything missing, and
-removes the CloudCLI web UI if the box has it), then it self-updates every night like a fresh
-deploy. What's preserved vs. changed:
-
-- **Kept:** your Claude login, everything under `/project`, Docker/Rust, and
-  the box's current OS (no release-upgrade — it just tracks the latest config).
+- **Kept:** your Claude login and token, everything under `/project`, Docker/Rust, the box's
+  timezone and current OS.
+- **Removed:** the CloudCLI web UI, and upstream `claudelxc`'s updater.
 - **Merged:** managed keys in `/root/.claude/settings.json` (auto mode, the deny floor, required
-  env, the curated plugins) are enforced, while anything you added — your own enabled plugins,
-  custom permissions, statusLine, hooks — is preserved. Managed entries that a newer release
-  retires (see `templates/settings.retired.json`) are removed. A pre-adopt copy is still saved
-  as `settings.json.pre-claudebox`.
-
-Re-running is safe. Afterward, `claudebox-doctor` should come back all-green.
+  env, the curated plugins) are enforced, while anything you added (your own plugins,
+  permissions, statusLine, hooks) is kept. A pre-adopt copy is saved as
+  `settings.json.pre-claudebox`.
 
 ## SSH
 
@@ -158,9 +176,11 @@ profile: there it overrides the full login for every Claude process, Remote Cont
 
 - **Start Claude in a shell:** `claude` (drops you in `/project`)
 - **Config:** `/root/.claude/settings.json` (permissions + env)
-- **Console / SSH:** `pct enter <id>` from the host, or `ssh root@<box-ip>`
+- **SSH:** `ssh root@<box-ip>`, or `ssh root@<hostname>` over Tailscale
+- **Console:** the VM's console in the Proxmox UI, or `qm terminal <id>` (Ctrl-O to leave); log in
+  as root with the password you set
 
-Deploy details (IP, update commands) are also written into the container's **Notes** panel in
+Deploy details (IP, update commands) are also written into the VM's **Notes** panel in
 the Proxmox UI.
 
 ## Good to know
@@ -170,6 +190,7 @@ the Proxmox UI.
   root. Anything merged to `stable` reaches every box by the next morning, so review every
   change before it lands there (including anything merged in from upstream).
 - Container images are never auto-updated; pin tags and update them deliberately.
-- Runs as root inside a **privileged** LXC (`--unprivileged 0`) with nesting, `keyctl`, and an
-  unconfined AppArmor profile — what Docker-in-LXC needs. Treat the box as trusted-network
-  equipment, not as an isolation boundary.
+- It is a **VM**, so a compromise of the box (by a prompt injection steering Claude, say) stays
+  inside the VM rather than reaching your Proxmox host. Inside it, Claude still runs as root in
+  auto mode, so treat everything in the box, including your Claude login, as readable by Claude.
+- Ubuntu security updates install daily by themselves (`unattended-upgrades`).

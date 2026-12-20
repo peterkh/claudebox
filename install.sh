@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # ============================================================================
-# claudebox - Claude Code LXC Deployer for Proxmox
-# Creates a fully provisioned Ubuntu 26.04 LXC container ready for Claude Code,
-# then hands it over to an idempotent converge that also self-updates nightly.
+# claudebox - Claude Code VM deployer for Proxmox
+# Creates an Ubuntu 26.04 VM from Ubuntu's signed cloud image, ready for Claude
+# Code, then hands it over to an idempotent converge that also self-updates
+# nightly. Reached by Remote Control (Claude app) and key-only SSH.
 #
 # Run on your Proxmox host:
 #   bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudebox/stable/install.sh)
@@ -22,30 +23,50 @@ REPO="${CLAUDEBOX_REPO:-https://github.com/peterkh/claudebox.git}"
 BRANCH="${CLAUDEBOX_BRANCH:-stable}"
 CHECKOUT="/opt/claudebox"
 
+# Ubuntu's cloud image, checked against SHA256SUMS, which must carry a valid
+# signature by Ubuntu's cloud image signing key ("UEC Image Automatic Signing
+# Key <cdimage@ubuntu.com>"). The fingerprint is pinned here; the key itself
+# is fetched from Ubuntu's keyserver and only trusted if it matches.
+IMG_BASE="https://cloud-images.ubuntu.com/releases/26.04/release"
+UBUNTU_CLOUD_FPR="D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"
+IMG_DIR="/var/lib/claudebox/images"
+
 # ── Colors & Helpers ────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'
 BOLD='\033[1m'; NC='\033[0m'
 info()    { echo -e "${CYAN}[INFO]${NC} $*"; }
 success() { echo -e "${GREEN}[OK]${NC} $*"; }
 warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
-error()   { echo -e "${RED}[ERROR]${NC} $*"; exit 1; }
+error()   { echo -e "${RED}[ERROR]${NC} $*"; cleanup_hint; exit 1; }
+
+# Once the VM exists, a failure leaves it half-built: say how to remove it.
+VM_CREATED=0
+cleanup_hint() {
+  [[ "$VM_CREATED" == 1 ]] || return 0
+  echo -e "        The half-built VM $VM_ID is still there. Remove it with:\n          qm stop $VM_ID; qm destroy $VM_ID --purge" >&2
+}
 
 # Never die silently: any command that trips `set -e` says so, with a line number.
-trap 'rc=$?; echo -e "\n${RED}[ERROR]${NC} install.sh aborted at line ${LINENO} (exit ${rc}).\n        Please report this with the output above: https://github.com/peterkh/claudebox/issues" >&2' ERR
+trap 'rc=$?; echo -e "\n${RED}[ERROR]${NC} install.sh aborted at line ${LINENO} (exit ${rc})." >&2; cleanup_hint' ERR
 
 header() {
   echo ""
   echo -e "${BOLD}╔══════════════════════════════════════════════════╗${NC}"
-  echo -e "${BOLD}║        Claude Code LXC Deployer (Proxmox)        ║${NC}"
+  echo -e "${BOLD}║        Claude Code VM Deployer (Proxmox)         ║${NC}"
   echo -e "${BOLD}╚══════════════════════════════════════════════════╝${NC}"
   echo ""
 }
 
 # ── Pre-flight checks ──────────────────────────────────────────────────────
 preflight() {
+  local c
   [[ $(id -u) -eq 0 ]] || error "This script must be run as root on the Proxmox host."
-  command -v pct   &>/dev/null || error "pct not found. Are you running this on a Proxmox host?"
-  command -v pveam &>/dev/null || error "pveam not found. Are you running this on a Proxmox host?"
+  for c in qm pvesm pvesh; do
+    command -v "$c" &>/dev/null || error "$c not found. Are you running this on a Proxmox host?"
+  done
+  for c in python3 curl gpgv sha256sum; do
+    command -v "$c" &>/dev/null || error "$c not found on this host (apt install $c)."
+  done
   [[ -t 0 ]] || error "This installer is interactive but stdin is not a terminal.
         Use process substitution rather than a pipe:
           bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudebox/stable/install.sh)"
@@ -55,16 +76,16 @@ preflight() {
 # Every one of these is guarded: a failing pvesh/pvesm/ip call must degrade to a
 # sane default, never abort the installer (`set -e` + `pipefail`).
 
-# storage_rows — the active storages that can hold container disks, most free
-# space first: name<TAB>type<TAB>free KiB<TAB>total KiB.
+# storage_rows — the active storages that can hold VM disks, most free space
+# first: name<TAB>type<TAB>free KiB<TAB>total KiB.
 storage_rows() {
-  { pvesm status --content rootdir 2>/dev/null || true; } \
+  { pvesm status --content images 2>/dev/null || true; } \
     | awk 'NR > 1 && $3 == "active" { printf "%s\t%s\t%s\t%s\n", $1, $2, $6, $4 }' \
     | sort -t$'\t' -k3,3nr
 }
 
 # The storage with the most free space; nothing is assumed about its name.
-default_rootdir_storage() {
+default_disk_storage() {
   local best
   best=$(storage_rows | head -n1 | cut -f1) || best=""
   echo "${best:-local-lvm}"
@@ -72,8 +93,8 @@ default_rootdir_storage() {
 
 storage_exists() {
   local stores
-  stores=$(pvesm status --content rootdir 2>/dev/null | awk 'NR>1 {print $1}') || return 0
-  [[ -z "$stores" ]] && return 0          # can't tell — let pct decide
+  stores=$(pvesm status --content images 2>/dev/null | awk 'NR>1 {print $1}') || return 0
+  [[ -z "$stores" ]] && return 0          # can't tell — let qm decide
   grep -qx "$1" <<<"$stores"
 }
 
@@ -85,12 +106,18 @@ storage_free() {
 # gib <KiB> — "412 GiB".
 gib() { awk -v k="$1" 'BEGIN { printf "%.0f GiB", k / 1048576 }'; }
 
-# Storage that holds LXC templates (vztmpl). Nearly always "local".
-default_template_storage() {
-  local stores
-  stores=$(pvesm status --content vztmpl 2>/dev/null | awk 'NR>1 {print $1}') || stores=""
-  grep -qx local <<<"$stores" && { echo local; return 0; }
-  head -n1 <<<"$stores" | grep . || echo local
+# snippet_stores — active storages that can hold snippets (cloud-init configs).
+snippet_stores() {
+  { pvesm status --content snippets 2>/dev/null || true; } | awk 'NR > 1 && $3 == "active" { print $1 }'
+}
+
+# enable_snippets_on_local — add "snippets" to the content types of 'local'.
+enable_snippets_on_local() {
+  local content
+  content=$(pvesh get /storage/local --output-format json 2>/dev/null \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin).get("content",""))') || content=""
+  [[ -n "$content" ]] || { warn "Could not read the content types of storage 'local'."; return 1; }
+  pvesm set local --content "$content,snippets" >/dev/null && SNIP_STORES=$(snippet_stores) && VM_SNIP=local
 }
 
 bridge_rows() {
@@ -110,13 +137,13 @@ host_gateway() {
 
 # id_in_use <id> — a container or VM on any node of the cluster has it.
 id_in_use() {
-  pct status "$1" &>/dev/null && return 0
+  qm status "$1" &>/dev/null && return 0
   compgen -G "/etc/pve/nodes/*/lxc/$1.conf" >/dev/null && return 0
   compgen -G "/etc/pve/nodes/*/qemu-server/$1.conf" >/dev/null && return 0
   return 1
 }
 
-# ssh_key_files — public keys on this host that can be given to the container.
+# ssh_key_files — public keys on this host that can be given to the VM.
 ssh_key_files() {
   local f
   for f in /root/.ssh/*.pub /root/.ssh/authorized_keys; do
@@ -125,52 +152,62 @@ ssh_key_files() {
   return 0
 }
 
+# ssh_keys_in <file> — the public key lines in a file (options/comments kept).
+ssh_keys_in() {
+  grep -E '(^|[[:space:]])(ssh-(ed25519|rsa|dss)|ecdsa-sha2-[a-z0-9-]+|sk-(ssh-ed25519|ecdsa-sha2-[a-z0-9-]+)@openssh\.com) ' "$1" 2>/dev/null || true
+}
+
 # problem <field> — what is wrong with that setting, or nothing.
 problem() {
   local free
   case $1 in
     id)
-      if ! [[ "$CT_ID" =~ ^[1-9][0-9]*$ ]] || (( CT_ID < 100 )); then echo "Container ID must be a number, 100 or higher."
-      elif id_in_use "$CT_ID"; then echo "ID $CT_ID is already used by a container or VM."; fi ;;
+      if ! [[ "$VM_ID" =~ ^[1-9][0-9]*$ ]] || (( VM_ID < 100 )); then echo "VM ID must be a number, 100 or higher."
+      elif id_in_use "$VM_ID"; then echo "ID $VM_ID is already used by a container or VM."; fi ;;
     hostname)
-      [[ "$CT_HOSTNAME" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] \
+      [[ "$VM_HOSTNAME" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] \
         || echo "Hostname: letters, digits and - only (not first or last)." ;;
     password)
-      if [[ -z "$CT_PASSWORD" ]]; then echo "Set a root password."
-      elif (( ${#CT_PASSWORD} < 5 )); then echo "The root password needs at least 5 characters (Proxmox requirement)."; fi ;;
+      if [[ -z "$VM_PASSWORD" ]]; then echo "Set a root password (used only on the Proxmox console)."
+      elif (( ${#VM_PASSWORD} < 8 )); then echo "The root password needs at least 8 characters."; fi ;;
     cores)
-      if ! [[ "$CT_CORES" =~ ^[1-9][0-9]*$ ]]; then echo "CPU cores must be a whole number, 1 or more."
-      elif (( CT_CORES > HOST_CORES )); then echo "This host only has $HOST_CORES CPU cores."; fi ;;
+      if ! [[ "$VM_CORES" =~ ^[1-9][0-9]*$ ]]; then echo "CPU cores must be a whole number, 1 or more."
+      elif (( VM_CORES > HOST_CORES )); then echo "This host only has $HOST_CORES CPU cores."; fi ;;
     ram)
-      [[ "$CT_RAM" =~ ^[1-9][0-9]*$ ]] && (( CT_RAM >= 512 )) || echo "RAM must be a whole number of MB, 512 or more." ;;
-    swap)
-      [[ "$CT_SWAP" =~ ^[0-9]+$ ]] || echo "Swap must be a whole number of MB (0 = none)." ;;
+      [[ "$VM_RAM" =~ ^[1-9][0-9]*$ ]] && (( VM_RAM >= 2048 )) || echo "RAM must be a whole number of MB, 2048 or more." ;;
     disk)
-      [[ "$CT_DISK" =~ ^[1-9][0-9]*$ ]] && (( CT_DISK >= 8 )) || echo "Disk must be at least 8 GB (the toolchain alone needs several)." ;;
+      [[ "$VM_DISK" =~ ^[1-9][0-9]*$ ]] && (( VM_DISK >= 16 )) || echo "Disk must be at least 16 GB (the toolchain alone needs several)." ;;
     storage)
-      if ! storage_exists "$CT_STORAGE"; then echo "Storage '$CT_STORAGE' does not exist or cannot hold containers."
+      if ! storage_exists "$VM_STORAGE"; then echo "Storage '$VM_STORAGE' does not exist or cannot hold VM disks."
       else
-        free=$(storage_free "$CT_STORAGE")
-        if [[ "$free" =~ ^[0-9]+$ && "$CT_DISK" =~ ^[0-9]+$ ]] && (( free < CT_DISK * 1048576 )); then
-          echo "$CT_STORAGE has only $(gib "$free") free; the disk needs $CT_DISK GB."
+        free=$(storage_free "$VM_STORAGE")
+        if [[ "$free" =~ ^[0-9]+$ && "$VM_DISK" =~ ^[0-9]+$ ]] && (( free < VM_DISK * 1048576 )); then
+          echo "$VM_STORAGE has only $(gib "$free") free; the disk needs $VM_DISK GB."
         fi
       fi ;;
+    snippets)
+      if [[ -z "$SNIP_STORES" ]]; then echo "No storage can hold snippets (the VM's cloud-init config). Select it to enable snippets on 'local'."
+      elif ! grep -qx "$VM_SNIP" <<<"$SNIP_STORES"; then echo "Storage '$VM_SNIP' cannot hold snippets."; fi ;;
     bridge)
-      ip -o link show "$CT_BRIDGE" &>/dev/null || echo "There is no bridge '$CT_BRIDGE' on this host." ;;
+      ip -o link show "$VM_BRIDGE" &>/dev/null || echo "There is no bridge '$VM_BRIDGE' on this host." ;;
     ip)
-      [[ "$CT_IP" == dhcp || "$CT_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] \
+      [[ "$VM_IP" == dhcp || "$VM_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] \
         || echo "Static IP must be in CIDR form, e.g. 192.168.1.50/24." ;;
     gw)
-      [[ "$CT_IP" == dhcp || "$CT_GW" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || echo "A static IP needs a gateway (an IPv4 address)." ;;
+      [[ "$VM_IP" == dhcp || "$VM_GW" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || echo "A static IP needs a gateway (an IPv4 address)." ;;
     dns)
-      [[ "$CT_DNS" =~ ^[0-9A-Fa-f:.]+$ ]] || echo "DNS server must be an IP address." ;;
+      [[ "$VM_DNS" =~ ^[0-9A-Fa-f:.]+$ ]] || echo "DNS server must be an IP address." ;;
     sshkey)
-      [[ -z "$CT_SSH_KEY" || -f "$CT_SSH_KEY" ]] || echo "SSH public key file not found: $CT_SSH_KEY" ;;
+      if [[ -z "$VM_SSH_KEY" ]]; then echo "An SSH public key is required: SSH is key-only."
+      elif [[ ! -f "$VM_SSH_KEY" ]]; then echo "SSH public key file not found: $VM_SSH_KEY"
+      elif [[ -z "$(ssh_keys_in "$VM_SSH_KEY")" ]]; then echo "No SSH public key found in $VM_SSH_KEY"; fi ;;
+    tskey)
+      [[ -z "$VM_TSKEY" || "$VM_TSKEY" =~ ^tskey-[A-Za-z0-9_-]+$ ]] || echo "A Tailscale auth key starts with tskey- (or leave it empty)." ;;
   esac
   return 0
 }
 
-FIELDS="id hostname password cores ram swap disk storage bridge ip gw dns sshkey"
+FIELDS="id hostname password cores ram disk storage snippets bridge ip gw dns sshkey tskey rc"
 
 # problems — every setting's problem, one per line.
 problems() {
@@ -185,7 +222,7 @@ problems() {
 # small or can't do it, or with --plain / CLAUDEBOX_TUI=0, the questions are
 # asked one by one. TUI_PY is the program; tui runs one screen of it.
 TUI=0
-TUI_TITLE="Claude Code LXC Deployer (Proxmox)"
+TUI_TITLE="claudebox: Claude Code VM Deployer (Proxmox)"
 read -r -d '' TUI_PY <<'PY' || true
 import curses, locale, os, sys, textwrap
 
@@ -488,41 +525,72 @@ tui_yesno() {
   [[ "$a" == y ]]
 }
 
-# ── Template Resolution ─────────────────────────────────────────────────────
-resolve_template() {
-  info "Resolving latest Ubuntu 26.04 LXC template from catalog..."
-  pveam update >/dev/null 2>&1 || true
 
-  # `pveam available` prints "<section> <template> <arch>" on PVE 9+ and
-  # "<section> <template>" on older releases, so never index a fixed column
-  # ($NF is the architecture on PVE 9, not the template). Split the whole
-  # listing on whitespace and match the template filename itself instead.
-  #
-  # Every step here is guarded: with `set -e -o pipefail` an unguarded
-  # `found=$(... | grep ...)` aborts the installer the moment grep matches
-  # nothing, which is exactly what made this exit silently right after the
-  # line above — the fallback below was never reached.
-  local host_arch catalog found
-  host_arch=$(dpkg --print-architecture 2>/dev/null || echo amd64)
-  catalog=$( { pveam available --section system 2>/dev/null || true; } | tr -s '[:space:]' '\n' )
-
-  found=$(printf '%s\n' "$catalog" \
-            | grep -E "^ubuntu-26\\.04-standard_.*_${host_arch}\\.tar\\.(zst|xz|gz)$" \
-            | sort -V | tail -n1) || found=""
-  if [[ -z "$found" ]]; then
-    found=$(printf '%s\n' "$catalog" \
-              | grep -E '^ubuntu-26\.04-standard_.*\.tar\.(zst|xz|gz)$' \
-              | sort -V | tail -n1) || found=""
+# ── Ubuntu cloud image: download once, verify every time ────────────────────
+# SHA256SUMS must be signed by the pinned Ubuntu key, and the image must match
+# its line in SHA256SUMS. A cached image is re-checked against today's sums, so
+# a stale or tampered cache is replaced rather than used.
+get_image() {
+  local arch tmp want have
+  arch=$(dpkg --print-architecture 2>/dev/null || echo amd64)
+  IMG_FILE="ubuntu-26.04-server-cloudimg-${arch}.img"
+  IMG_PATH="$IMG_DIR/$IMG_FILE"
+  tmp=$(mktemp -d)
+  info "Checking Ubuntu's signature on the 26.04 cloud image checksums..."
+  curl -fsSL "$IMG_BASE/SHA256SUMS" -o "$tmp/SHA256SUMS" \
+    && curl -fsSL "$IMG_BASE/SHA256SUMS.gpg" -o "$tmp/SHA256SUMS.gpg" \
+    || { rm -rf "$tmp"; error "Could not download SHA256SUMS from $IMG_BASE"; }
+  curl -fsSL "https://keyserver.ubuntu.com/pks/lookup?op=get&options=mr&search=0x${UBUNTU_CLOUD_FPR}" -o "$tmp/key.asc" \
+    || { rm -rf "$tmp"; error "Could not fetch Ubuntu's cloud image signing key from keyserver.ubuntu.com"; }
+  dearmor "$tmp/key.asc" "$tmp/key.gpg" || { rm -rf "$tmp"; error "Could not read Ubuntu's cloud image signing key."; }
+  # gpgv reports VALIDSIG <fingerprint of the signing key>: only the pinned one counts.
+  if ! grep -q "^\[GNUPG:\] VALIDSIG $UBUNTU_CLOUD_FPR " \
+       <<<"$(gpgv --status-fd 1 --keyring "$tmp/key.gpg" "$tmp/SHA256SUMS.gpg" "$tmp/SHA256SUMS" 2>/dev/null)"; then
+    rm -rf "$tmp"
+    error "SHA256SUMS is not validly signed by Ubuntu's cloud image key ($UBUNTU_CLOUD_FPR). Not using the image."
   fi
+  want=$(awk -v f="*$IMG_FILE" '$2 == f { print $1 }' "$tmp/SHA256SUMS")
+  rm -rf "$tmp"
+  [[ "$want" =~ ^[0-9a-f]{64}$ ]] || error "No checksum for $IMG_FILE in Ubuntu's SHA256SUMS."
+  success "Signature OK (Ubuntu cloud image key)."
 
-  if [[ -n "$found" ]]; then
-    TEMPLATE="$found"; success "Using template: $TEMPLATE"
-  else
-    TEMPLATE="ubuntu-26.04-standard_26.04-1_${host_arch}.tar.zst"
-    warn "No 26.04 template found in the catalog; using fallback name: $TEMPLATE"
-    warn "If the download below fails, check the catalog with:"
-    warn "  pveam update && pveam available --section system | grep ubuntu-26.04"
+  mkdir -p "$IMG_DIR"
+  have=$( { sha256sum "$IMG_PATH" 2>/dev/null || true; } | awk '{ print $1 }')
+  if [[ "$have" == "$want" ]]; then
+    success "Cached image matches: $IMG_PATH"
+    return 0
   fi
+  info "Downloading $IMG_FILE (about 800 MB)..."
+  curl -fL --progress-bar "$IMG_BASE/$IMG_FILE" -o "$IMG_PATH.part" || error "Image download failed."
+  have=$(sha256sum "$IMG_PATH.part" | awk '{ print $1 }')
+  if [[ "$have" != "$want" ]]; then
+    rm -f "$IMG_PATH.part"
+    error "The downloaded image does not match Ubuntu's signed checksum. Not using it."
+  fi
+  mv -f "$IMG_PATH.part" "$IMG_PATH"
+  success "Image verified: $IMG_PATH"
+}
+
+# dearmor <in.asc> <out.gpg> — ASCII-armored key to the binary form gpgv reads.
+dearmor() {
+  if command -v gpg &>/dev/null; then
+    gpg --batch --yes --dearmor -o "$2" "$1" 2>/dev/null && return 0
+  fi
+  python3 - "$1" "$2" <<'PY'
+import base64, sys
+lines = open(sys.argv[1]).read().splitlines()
+start = lines.index("-----BEGIN PGP PUBLIC KEY BLOCK-----") + 1
+while lines[start].strip():          # armor headers end at the first blank line
+    start += 1
+body = []
+for line in lines[start + 1:]:
+    if line.startswith("-----END"):
+        break
+    if line.startswith("="):         # CRC24 checksum line
+        continue
+    body.append(line.strip())
+open(sys.argv[2], "wb").write(base64.b64decode("".join(body)))
+PY
 }
 
 # ── Configuration ───────────────────────────────────────────────────────────
@@ -532,13 +600,14 @@ get_config() {
   HOST_RAM_MB=$(awk '/^MemTotal:/ { print int($2 / 1024) }' /proc/meminfo 2>/dev/null || echo 0)
   STORAGES=$(storage_rows) || STORAGES=""
   BRIDGES=$(bridge_rows) || BRIDGES=""
-  TEMPLATE_STORAGE=$(default_template_storage)
-  resolve_template
+  SNIP_STORES=$(snippet_stores) || SNIP_STORES=""
 
-  CT_ID=$NEXT_ID; CT_HOSTNAME=claude-code; CT_PASSWORD=""
-  CT_CORES=$(( HOST_CORES < 4 ? HOST_CORES : 4 )); CT_RAM=10240; CT_SWAP=2048; CT_DISK=30
-  CT_STORAGE=$(default_rootdir_storage); CT_BRIDGE=$(default_bridge)
-  CT_IP=dhcp; CT_GW=""; CT_DNS=1.1.1.1; CT_SSH_KEY=""
+  VM_ID=$NEXT_ID; VM_HOSTNAME=claudebox; VM_PASSWORD=""
+  VM_CORES=$(( HOST_CORES < 4 ? HOST_CORES : 4 )); VM_RAM=8192; VM_DISK=40
+  VM_STORAGE=$(default_disk_storage); VM_BRIDGE=$(default_bridge)
+  VM_SNIP=$(grep -x local <<<"$SNIP_STORES" || head -n1 <<<"$SNIP_STORES" || true)
+  VM_IP=dhcp; VM_GW=""; VM_DNS=1.1.1.1
+  VM_SSH_KEY=""; VM_TSKEY=""; VM_RC=n
 
   tui_init
   if [[ "$TUI" == 1 ]]; then form; print_config; else ask_config; fi
@@ -548,15 +617,17 @@ print_config() {
   echo ""
   echo -e "${BOLD}Summary${NC}"
   echo "─────────────────────────────────────────────────"
-  echo "  CT ID:     $CT_ID"
-  echo "  Hostname:  $CT_HOSTNAME"
-  echo "  Template:  $TEMPLATE"
-  echo "  CPU:       $CT_CORES cores"
-  echo "  RAM:       $CT_RAM MB ($(( CT_RAM / 1024 )) GB)"
-  echo "  Swap:      $CT_SWAP MB"
-  echo "  Disk:      ${CT_DISK}G on $CT_STORAGE"
-  echo "  Network:   $CT_IP on $CT_BRIDGE${CT_GW:+ (gateway $CT_GW)}"
-  echo "  DNS:       $CT_DNS"
+  echo "  VM ID:     $VM_ID"
+  echo "  Hostname:  $VM_HOSTNAME"
+  echo "  Image:     Ubuntu 26.04 cloud image (signature-checked)"
+  echo "  CPU:       $VM_CORES cores"
+  echo "  RAM:       $VM_RAM MB ($(( VM_RAM / 1024 )) GB)"
+  echo "  Disk:      ${VM_DISK}G on $VM_STORAGE"
+  echo "  Network:   $VM_IP on $VM_BRIDGE${VM_GW:+ (gateway $VM_GW)}"
+  echo "  DNS:       $VM_DNS"
+  echo "  SSH key:   $VM_SSH_KEY"
+  echo "  Tailscale: $([[ -n "$VM_TSKEY" ]] && echo "joins with the auth key you gave" || echo "run 'tailscale up' in the box yourself")"
+  echo "  Remote Control: $([[ "$VM_RC" == y ]] && echo "on (starts once you run 'claude auth login')" || echo "off")"
   echo "  Tracks:    $REPO ($BRANCH) — nightly self-update"
   echo "─────────────────────────────────────────────────"
   echo ""
@@ -568,11 +639,10 @@ form() {
   local choice=id text bad
   while :; do
     bad=$(problems)
-    text="Template: $TEMPLATE
-This host: $HOST_CORES CPU cores, $(( HOST_RAM_MB / 1024 )) GB RAM. Pick a setting and press Enter to change it, then Create."
+    text="This host: $HOST_CORES CPU cores, $(( HOST_RAM_MB / 1024 )) GB RAM. Pick a setting and press Enter to change it, then Create."
     [[ -n "$bad" ]] && text+=$'\n'"$(sed 's/^/⚠ /' <<<"$bad")"
     if ! choice=$(tui menu "$text" "$choice" "$(form_items)"); then
-      tui_yesno "Quit without creating a container?" n && { echo "Aborted."; exit 0; }
+      tui_yesno "Quit without creating a VM?" n && { echo "Aborted."; exit 0; }
       choice=id; continue
     fi
     if [[ "$choice" == @create ]]; then
@@ -591,25 +661,27 @@ form_items() {
   local f label value free
   for f in $FIELDS; do
     case $f in
-      id)       label="Container ID";  value=$CT_ID ;;
-      hostname) label="Hostname";      value=$CT_HOSTNAME ;;
-      password) label="Root password"; value=$([[ -n "$CT_PASSWORD" ]] && echo "set (hidden)" || echo "not set") ;;
-      cores)    label="CPU cores";     value=$CT_CORES ;;
-      ram)      label="RAM";           value="$CT_RAM MB" ;;
-      swap)     label="Swap";          value="$CT_SWAP MB" ;;
-      disk)     label="Disk size";     value="$CT_DISK GB" ;;
-      storage)  label="Storage";       free=$(storage_free "$CT_STORAGE")
-                value="$CT_STORAGE${free:+ ($(gib "$free") free)}" ;;
-      bridge)   label="Network bridge"; value=$CT_BRIDGE ;;
-      ip)       label="IP address";    value=$([[ "$CT_IP" == dhcp ]] && echo "DHCP" || echo "$CT_IP") ;;
-      gw)       [[ "$CT_IP" == dhcp ]] && continue
-                label="Gateway";       value=${CT_GW:-not set} ;;
-      dns)      label="DNS server";    value=$CT_DNS ;;
-      sshkey)   label="SSH public key"; value=${CT_SSH_KEY:-none} ;;
+      id)       label="VM ID";         value=$VM_ID ;;
+      hostname) label="Hostname";      value=$VM_HOSTNAME ;;
+      password) label="Root password"; value=$([[ -n "$VM_PASSWORD" ]] && echo "set (console only)" || echo "not set") ;;
+      cores)    label="CPU cores";     value=$VM_CORES ;;
+      ram)      label="RAM";           value="$VM_RAM MB" ;;
+      disk)     label="Disk size";     value="$VM_DISK GB" ;;
+      storage)  label="Disk storage";  free=$(storage_free "$VM_STORAGE")
+                value="$VM_STORAGE${free:+ ($(gib "$free") free)}" ;;
+      snippets) label="Snippets store"; value=${VM_SNIP:-none} ;;
+      bridge)   label="Network bridge"; value=$VM_BRIDGE ;;
+      ip)       label="IP address";    value=$([[ "$VM_IP" == dhcp ]] && echo "DHCP" || echo "$VM_IP") ;;
+      gw)       [[ "$VM_IP" == dhcp ]] && continue
+                label="Gateway";       value=${VM_GW:-not set} ;;
+      dns)      label="DNS server";    value=$VM_DNS ;;
+      sshkey)   label="SSH public key"; value=${VM_SSH_KEY:-none} ;;
+      tskey)    label="Tailscale key"; value=$([[ -n "$VM_TSKEY" ]] && echo "set (hidden)" || echo "none (tailscale up later)") ;;
+      rc)       label="Remote Control"; value=$([[ "$VM_RC" == y ]] && echo "on" || echo "off") ;;
     esac
     printf '%s\t%-16s %s%s\n' "$f" "$label" "$value" "$([[ -n "$(problem "$f")" ]] && echo "   ⚠")"
   done
-  printf -- '-\t\n@create\t▶ Create the container\n'
+  printf -- '-\t\n@create\t▶ Create the VM\n'
 }
 
 # edit_field <field> — change one setting. Esc keeps it as it was.
@@ -617,140 +689,133 @@ edit_field() {
   local v v2 items name type free total note
   case $1 in
     id)
-      v=$(tui input "Container ID: 100 or higher, not used by another container or VM ($NEXT_ID is the next free one)." "$CT_ID") && CT_ID=$v ;;
+      v=$(tui input "VM ID: 100 or higher, not used by another container or VM ($NEXT_ID is the next free one)." "$VM_ID") && VM_ID=$v ;;
     hostname)
-      v=$(tui input "Hostname for the container:" "$CT_HOSTNAME") && CT_HOSTNAME=$v ;;
+      v=$(tui input "Hostname for the VM (also its Tailscale and Remote Control name):" "$VM_HOSTNAME") && VM_HOSTNAME=$v ;;
     password)
-      if v=$(tui input "Root password for the container (5 characters or more):" "" secret) \
+      if v=$(tui input "Root password, for the Proxmox console only (SSH never accepts passwords). 8 characters or more:" "" secret) \
           && v2=$(tui input "Type the root password again:" "" secret); then
-        if [[ "$v" == "$v2" ]]; then CT_PASSWORD=$v; else tui_msg "⚠ The passwords don't match; the password was not changed."; fi
+        if [[ "$v" == "$v2" ]]; then VM_PASSWORD=$v; else tui_msg "⚠ The passwords don't match; the password was not changed."; fi
       fi ;;
     cores)
-      v=$(tui input "CPU cores (this host has $HOST_CORES):" "$CT_CORES") && CT_CORES=$v ;;
+      v=$(tui input "CPU cores (this host has $HOST_CORES):" "$VM_CORES") && VM_CORES=$v ;;
     ram)
-      v=$(tui input "RAM in MB (10240 = 10 GB; this host has $HOST_RAM_MB MB):" "$CT_RAM") && CT_RAM=$v ;;
-    swap)
-      v=$(tui input "Swap in MB (0 = none):" "$CT_SWAP") && CT_SWAP=$v ;;
+      v=$(tui input "RAM in MB (8192 = 8 GB; this host has $HOST_RAM_MB MB):" "$VM_RAM") && VM_RAM=$v ;;
     disk)
-      v=$(tui input "Disk size in GB (8 or more):" "$CT_DISK") && CT_DISK=$v ;;
+      v=$(tui input "Disk size in GB (16 or more):" "$VM_DISK") && VM_DISK=$v ;;
     storage)
       if [[ -z "$STORAGES" ]]; then
-        v=$(tui input "Proxmox didn't list any storage for container disks. Storage name:" "$CT_STORAGE") && CT_STORAGE=$v
+        v=$(tui input "Proxmox didn't list any storage for VM disks. Storage name:" "$VM_STORAGE") && VM_STORAGE=$v
       else
         items=""
         while IFS=$'\t' read -r name type free total; do
           note=""
-          [[ "$CT_DISK" =~ ^[0-9]+$ ]] && (( free < CT_DISK * 1048576 )) && note="   too small for $CT_DISK GB"
+          [[ "$VM_DISK" =~ ^[0-9]+$ ]] && (( free < VM_DISK * 1048576 )) && note="   too small for $VM_DISK GB"
           items+=$(printf '%s\t%-20s %-10s %9s free of %s%s' "$name" "$name" "$type" "$(gib "$free")" "$(gib "$total")" "$note")$'\n'
         done <<<"$STORAGES"
-        v=$(tui menu "Storage for the container's disk: the storages on this host that can hold containers, most free space first." "$CT_STORAGE" "$items") && CT_STORAGE=$v
+        v=$(tui menu "Storage for the VM's disk: the storages on this host that can hold VM disks, most free space first." "$VM_STORAGE" "$items") && VM_STORAGE=$v
+      fi ;;
+    snippets)
+      if [[ -z "$SNIP_STORES" ]]; then
+        if tui_yesno "No storage on this host can hold snippets, which is where the VM's cloud-init config (hostname and your SSH public key, nothing secret) is kept. Add 'snippets' to the content types of storage 'local'?" y; then
+          enable_snippets_on_local || tui_msg "⚠ Could not enable snippets on 'local'. Add it under Datacenter > Storage > local > Content."
+        fi
+      else
+        v=$(tui menu "Storage for the VM's cloud-init config (a snippet):" "$VM_SNIP" "$(awk '{ print $1 "\t" $1 }' <<<"$SNIP_STORES")") && VM_SNIP=$v
       fi ;;
     bridge)
       if [[ -z "$BRIDGES" ]]; then
-        v=$(tui input "No bridges found on this host. Network bridge:" "$CT_BRIDGE") && CT_BRIDGE=$v
+        v=$(tui input "No bridges found on this host. Network bridge:" "$VM_BRIDGE") && VM_BRIDGE=$v
       else
-        v=$(tui menu "Network bridge the container connects to:" "$CT_BRIDGE" "$(awk '{ print $1 "\t" $1 }' <<<"$BRIDGES")") && CT_BRIDGE=$v
+        v=$(tui menu "Network bridge the VM connects to:" "$VM_BRIDGE" "$(awk '{ print $1 "\t" $1 }' <<<"$BRIDGES")") && VM_BRIDGE=$v
       fi ;;
     ip)
-      if v=$(tui menu "How does the container get its IP address?" "$([[ "$CT_IP" == dhcp ]] && echo dhcp || echo static)" \
+      if v=$(tui menu "How does the VM get its IP address?" "$([[ "$VM_IP" == dhcp ]] && echo dhcp || echo static)" \
           $'dhcp\tDHCP (your router hands one out)\nstatic\tStatic address...'); then
         if [[ "$v" == dhcp ]]; then
-          CT_IP=dhcp
-        elif v=$(tui input "Static IP address with its prefix length, e.g. 192.168.1.50/24:" "$([[ "$CT_IP" != dhcp ]] && echo "$CT_IP")"); then
-          CT_IP=$v
-          [[ -n "$CT_GW" ]] || CT_GW=$(host_gateway) || CT_GW=""
+          VM_IP=dhcp
+        elif v=$(tui input "Static IP address with its prefix length, e.g. 192.168.1.50/24:" "$([[ "$VM_IP" != dhcp ]] && echo "$VM_IP")"); then
+          VM_IP=$v
+          [[ -n "$VM_GW" ]] || VM_GW=$(host_gateway) || VM_GW=""
         fi
       fi ;;
     gw)
-      v=$(tui input "Gateway for the static address:" "${CT_GW:-$(host_gateway)}") && CT_GW=$v ;;
+      v=$(tui input "Gateway for the static address:" "${VM_GW:-$(host_gateway)}") && VM_GW=$v ;;
     dns)
-      v=$(tui input "DNS server:" "$CT_DNS") && CT_DNS=$v ;;
+      v=$(tui input "DNS server:" "$VM_DNS") && VM_DNS=$v ;;
     sshkey)
-      items=$( { ssh_key_files | awk '{ print $0 "\t" $0 }'; printf '@none\tNone\n@other\tAnother file...\n'; } )
-      if v=$(tui menu "SSH public key to let in as root (optional):" "${CT_SSH_KEY:-@none}" "$items"); then
+      items=$( { ssh_key_files | awk '{ print $0 "\t" $0 }'; printf '@other\tAnother file...\n'; } )
+      if v=$(tui menu "SSH public key(s) to let in as root. Required: SSH never accepts passwords." "${VM_SSH_KEY:-@other}" "$items"); then
         case $v in
-          @none) CT_SSH_KEY="" ;;
-          @other) v=$(tui input "Path to an SSH public key file:" "$CT_SSH_KEY") && CT_SSH_KEY=$v ;;
-          *) CT_SSH_KEY=$v ;;
+          @other) v=$(tui input "Path to a file with your SSH public key(s):" "$VM_SSH_KEY") && VM_SSH_KEY=$v ;;
+          *) VM_SSH_KEY=$v ;;
         esac
       fi ;;
+    tskey)
+      v=$(tui input "Tailscale auth key (optional). Make a one-off, non-reusable key in the Tailscale admin console; it is used once and destroyed. Leave empty to run 'tailscale up' in the box yourself." "" secret) && VM_TSKEY=$v ;;
+    rc)
+      if tui_yesno "Turn on Remote Control? Anyone signed in to your Claude account can then drive this box as root from the Claude app. It starts once you run 'claude auth login' in the box." "$VM_RC"; then VM_RC=y; else VM_RC=n; fi ;;
   esac
   return 0
 }
 
 # ask_config — the same settings as plain questions, one at a time.
 ask_config() {
-  local pair i def pick name type free total bad
-  echo -e "${BOLD}Container Configuration${NC}"
+  local i def pick name type free total bad confirm
+  echo -e "${BOLD}VM Configuration${NC}"
   echo "─────────────────────────────────────────────────"
-  read -rp "Container ID [$NEXT_ID]: " CT_ID
-  CT_ID="${CT_ID:-$NEXT_ID}"
-  [[ "$CT_ID" =~ ^[0-9]+$ ]] || error "Container ID must be a number."
-  id_in_use "$CT_ID" && error "Container ID $CT_ID is already used by a container or VM."
+  read -rp "VM ID [$NEXT_ID]: " VM_ID; VM_ID="${VM_ID:-$NEXT_ID}"
+  read -rp "Hostname [claudebox]: " VM_HOSTNAME; VM_HOSTNAME="${VM_HOSTNAME:-claudebox}"
 
-  read -rp "Hostname [claude-code]: " CT_HOSTNAME
-  CT_HOSTNAME="${CT_HOSTNAME:-claude-code}"
+  read -rsp "Root password (Proxmox console only; SSH is key-only): " VM_PASSWORD; echo ""
+  read -rsp "Confirm root password: " pick; echo ""
+  [[ "$VM_PASSWORD" == "$pick" ]] || error "Passwords do not match."
 
-  # Proxmox rejects root passwords shorter than 5 characters — catch it here
-  # rather than after every other prompt, at `pct create`.
-  read -rsp "Root password: " CT_PASSWORD; echo ""
-  [[ -n "$CT_PASSWORD" ]] || error "Password cannot be empty."
-  [[ ${#CT_PASSWORD} -ge 5 ]] || error "Password must be at least 5 characters (Proxmox requirement)."
-  read -rsp "Confirm root password: " CT_PASSWORD2; echo ""
-  [[ "$CT_PASSWORD" == "$CT_PASSWORD2" ]] || error "Passwords do not match."
-
-  read -rp "CPU cores [$CT_CORES]: " pick; CT_CORES="${pick:-$CT_CORES}"
-  read -rp "RAM in MB [10240]: " CT_RAM; CT_RAM="${CT_RAM:-10240}"
-  read -rp "Swap in MB [2048]: " CT_SWAP; CT_SWAP="${CT_SWAP:-2048}"
-  read -rp "Disk size in GB [30]: " CT_DISK; CT_DISK="${CT_DISK:-30}"
-  for pair in "CPU cores:$CT_CORES" "RAM:$CT_RAM" "Swap:$CT_SWAP" "Disk size:$CT_DISK"; do
-    [[ "${pair#*:}" =~ ^[0-9]+$ ]] || error "${pair%%:*} must be a whole number (got '${pair#*:}')."
-  done
-  [[ "$CT_CORES" -ge 1 ]] || error "CPU cores must be at least 1."
-  [[ "$CT_RAM"   -ge 512 ]] || error "RAM must be at least 512 MB."
-  [[ "$CT_DISK"  -ge 8 ]] || error "Disk must be at least 8 GB (the toolchain alone needs several)."
+  read -rp "CPU cores [$VM_CORES]: " pick; VM_CORES="${pick:-$VM_CORES}"
+  read -rp "RAM in MB [$VM_RAM]: " pick; VM_RAM="${pick:-$VM_RAM}"
+  read -rp "Disk size in GB [$VM_DISK]: " pick; VM_DISK="${pick:-$VM_DISK}"
 
   # Storage: picked from what this host has, most free space first.
   if [[ -n "$STORAGES" ]]; then
-    echo "Storage for the container's disk:"
+    echo "Storage for the VM's disk:"
     i=0; def=1
     while IFS=$'\t' read -r name type free total; do
       i=$(( i + 1 ))
       printf '  %d) %-20s %-10s %9s free of %s\n' "$i" "$name" "$type" "$(gib "$free")" "$(gib "$total")"
-      [[ "$name" == "$CT_STORAGE" ]] && def=$i
+      [[ "$name" == "$VM_STORAGE" ]] && def=$i
     done <<<"$STORAGES"
     read -rp "Storage [$def]: " pick; pick="${pick:-$def}"
     if [[ "$pick" =~ ^[0-9]+$ ]] && (( pick >= 1 && pick <= i )); then
-      CT_STORAGE=$(sed -n "${pick}p" <<<"$STORAGES" | cut -f1)
+      VM_STORAGE=$(sed -n "${pick}p" <<<"$STORAGES" | cut -f1)
     else
-      CT_STORAGE=$pick
+      VM_STORAGE=$pick
     fi
   else
-    read -rp "Storage [$CT_STORAGE]: " pick; CT_STORAGE="${pick:-$CT_STORAGE}"
+    read -rp "Storage [$VM_STORAGE]: " pick; VM_STORAGE="${pick:-$VM_STORAGE}"
   fi
-  [[ -z "$(problem storage)" ]] || error "$(problem storage)
-        Available: $(cut -f1 <<<"$STORAGES" | xargs)"
 
-  read -rp "Network bridge [$CT_BRIDGE]${BRIDGES:+ ($(xargs <<<"$BRIDGES"))}: " pick; CT_BRIDGE="${pick:-$CT_BRIDGE}"
-  ip -o link show "$CT_BRIDGE" &>/dev/null || warn "Bridge '$CT_BRIDGE' not found on this host; pct create may fail."
+  if [[ -z "$SNIP_STORES" ]]; then
+    echo "No storage can hold snippets, where the VM's cloud-init config (hostname, SSH public key) is kept."
+    read -rp "Add 'snippets' to the content types of storage 'local'? (Y/n): " pick
+    [[ "$pick" =~ ^[Nn]$ ]] && error "A snippets storage is needed. Enable it under Datacenter > Storage, then run again."
+    enable_snippets_on_local || error "Could not enable snippets on 'local'."
+  else
+    read -rp "Snippets storage [$VM_SNIP] ($(xargs <<<"$SNIP_STORES")): " pick; VM_SNIP="${pick:-$VM_SNIP}"
+  fi
 
-  read -rp "IP address (DHCP or x.x.x.x/xx) [dhcp]: " CT_IP
-  CT_IP="${CT_IP:-dhcp}"
-  if [[ "$CT_IP" != "dhcp" ]]; then
-    # pct needs CIDR notation; a bare address is silently useless otherwise.
-    [[ "$CT_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] \
-      || error "Static IP must be in CIDR form, e.g. 192.168.1.50/24 (got '$CT_IP')."
+  read -rp "Network bridge [$VM_BRIDGE]${BRIDGES:+ ($(xargs <<<"$BRIDGES"))}: " pick; VM_BRIDGE="${pick:-$VM_BRIDGE}"
+  read -rp "IP address (DHCP or x.x.x.x/xx) [dhcp]: " VM_IP; VM_IP="${VM_IP:-dhcp}"
+  if [[ "$VM_IP" != "dhcp" ]]; then
     def=$(host_gateway) || def=""
-    read -rp "Gateway${def:+ [$def]}: " CT_GW; CT_GW="${CT_GW:-$def}"
-    [[ "$CT_GW" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || error "Gateway must be an IPv4 address."
+    read -rp "Gateway${def:+ [$def]}: " VM_GW; VM_GW="${VM_GW:-$def}"
   fi
-  read -rp "DNS server [1.1.1.1]: " CT_DNS; CT_DNS="${CT_DNS:-1.1.1.1}"
-  read -rp "Path to SSH public key (optional, press Enter to skip): " CT_SSH_KEY
-  if [[ -n "${CT_SSH_KEY:-}" && ! -f "$CT_SSH_KEY" ]]; then
-    error "SSH public key file not found: $CT_SSH_KEY (leave blank to skip)"
-  fi
+  read -rp "DNS server [$VM_DNS]: " pick; VM_DNS="${pick:-$VM_DNS}"
+  read -rp "SSH public key file (required)${VM_SSH_KEY:+ [$VM_SSH_KEY]}: " pick; VM_SSH_KEY="${pick:-$VM_SSH_KEY}"
+  read -rsp "Tailscale auth key (optional, one-off; Enter to skip): " VM_TSKEY; echo ""
+  read -rp "Turn on Remote Control (Claude app; anyone on your Claude account can drive the box)? (y/N): " pick
+  [[ "$pick" =~ ^[Yy]$ ]] && VM_RC=y || VM_RC=n
 
-  # The same checks the full-screen form runs (ID range, hostname, cores, DNS, ...).
+  # The same checks the full-screen form runs.
   bad=$(problems)
   [[ -z "$bad" ]] || error "${bad//$'\n'/$'\n'        }"
 
@@ -759,159 +824,249 @@ ask_config() {
   [[ "$confirm" =~ ^[Yy]$ ]] || { echo "Aborted."; exit 0; }
 }
 
-# ── Download Ubuntu 26.04 Template ─────────────────────────────────────────
-get_template() {
-  info "Checking for template: $TEMPLATE"
-  local store="${TEMPLATE_STORAGE:-local}"
-  if ! grep -qF "$TEMPLATE" <<<"$(pveam list "$store" 2>/dev/null)"; then
-    info "Downloading $TEMPLATE to storage '$store' ..."
-    pveam download "$store" "$TEMPLATE" || error "Failed to download template '$TEMPLATE'.
-        Check what the catalog offers with:
-          pveam update && pveam available --section system | grep ubuntu-26.04"
-  else
-    success "Template already downloaded: $TEMPLATE"
-  fi
-  TEMPLATE_PATH="$store:vztmpl/$TEMPLATE"
+# ── cloud-init user-data (no secrets) ───────────────────────────────────────
+# Only what first boot needs: hostname, your SSH public key for root, and the
+# QEMU guest agent the rest of the install runs through. The root password and
+# the Tailscale key never go here: the snippet stays on the host and is served
+# to the VM on its cloud-init drive for as long as the VM exists.
+write_userdata() {
+  local path key
+  SNIPPET="claudebox-${VM_ID}-user.yaml"
+  path=$(pvesm path "$VM_SNIP:snippets/$SNIPPET") || error "Could not resolve a path on storage '$VM_SNIP' for the snippet."
+  mkdir -p "$(dirname "$path")"
+  {
+    echo "#cloud-config"
+    echo "# Managed by claudebox for VM $VM_ID. Public data only."
+    echo "hostname: $VM_HOSTNAME"
+    echo "manage_etc_hosts: true"
+    echo "users: []"                 # no default 'ubuntu' user: root, by key only
+    echo "disable_root: false"
+    echo "ssh_pwauth: false"
+    echo "ssh_authorized_keys:"
+    while IFS= read -r key; do
+      key=${key//\\/\\\\}; key=${key//\"/\\\"}
+      echo "  - \"$key\""
+    done <<<"$(ssh_keys_in "$VM_SSH_KEY")"
+    echo "package_update: true"
+    echo "packages: [qemu-guest-agent, git, ca-certificates]"
+    echo "runcmd:"
+    echo "  - [systemctl, enable, --now, qemu-guest-agent]"
+  } > "$path"
+  chmod 0644 "$path"
 }
 
-# ── Create Container ───────────────────────────────────────────────────────
-create_container() {
-  info "Creating LXC container $CT_ID..."
-  local net_str="name=eth0,bridge=${CT_BRIDGE:-vmbr0}"
-  if [[ "$CT_IP" == "dhcp" ]]; then net_str+=",ip=dhcp"; else net_str+=",ip=$CT_IP,gw=$CT_GW"; fi
-
-  local cmd=(
-    pct create "$CT_ID" "$TEMPLATE_PATH"
-    --hostname "$CT_HOSTNAME"
-    --cores "$CT_CORES" --memory "$CT_RAM" --swap "$CT_SWAP"
-    --rootfs "$CT_STORAGE:$CT_DISK" --net0 "$net_str" --nameserver "$CT_DNS"
-    --ostype ubuntu --unprivileged 0 --features "nesting=1,keyctl=1"
-    --onboot 1 --start 0
-  )
-  if [[ -n "${CT_SSH_KEY:-}" && -f "$CT_SSH_KEY" ]]; then cmd+=(--ssh-public-keys "$CT_SSH_KEY"); fi
-  "${cmd[@]}"
-  success "Container $CT_ID created."
-
-  info "Setting AppArmor profile to unconfined (required for Docker)..."
-  echo "lxc.apparmor.profile: unconfined" >> "/etc/pve/lxc/${CT_ID}.conf"
+# ── Create the VM ───────────────────────────────────────────────────────────
+create_vm() {
+  local ipcfg="ip=dhcp"
+  [[ "$VM_IP" == dhcp ]] || ipcfg="ip=$VM_IP,gw=$VM_GW"
+  info "Creating VM $VM_ID..."
+  qm create "$VM_ID" --name "$VM_HOSTNAME" --tags claudebox \
+    --ostype l26 --machine q35 --cores "$VM_CORES" --memory "$VM_RAM" \
+    --scsihw virtio-scsi-single --net0 "virtio,bridge=$VM_BRIDGE,firewall=1" \
+    --serial0 socket --vga serial0 --agent enabled=1 --onboot 1
+  VM_CREATED=1
+  info "Importing the verified image as the VM's disk..."
+  qm set "$VM_ID" --scsi0 "$VM_STORAGE:0,import-from=$IMG_PATH,discard=on,ssd=1,iothread=1" >/dev/null
+  qm resize "$VM_ID" scsi0 "${VM_DISK}G" >/dev/null
+  qm set "$VM_ID" --ide2 "$VM_STORAGE:cloudinit" --boot order=scsi0 \
+    --ipconfig0 "$ipcfg" --nameserver "$VM_DNS" \
+    --cicustom "user=$VM_SNIP:snippets/$SNIPPET" >/dev/null
+  success "VM $VM_ID created."
 }
 
-# ── Start & Wait for Network ──────────────────────────────────────────────
-start_container() {
-  info "Starting container $CT_ID..."
-  pct start "$CT_ID"; sleep 3
-  # The root password goes in over stdin here, not as `pct create --password`,
-  # which would show it in the host's process list while the container is built.
-  if printf 'root:%s\n' "$CT_PASSWORD" | pct exec "$CT_ID" -- chpasswd; then
-    success "Root password set."
+# Proxmox firewall for the VM: inbound SSH, ping and Tailscale's direct-path
+# UDP port only; everything the VM starts itself is allowed back in. It takes
+# effect only while the datacenter firewall is enabled.
+write_firewall() {
+  cat > "/etc/pve/firewall/${VM_ID}.fw" <<'FW'
+# Managed by claudebox.
+[OPTIONS]
+enable: 1
+policy_in: DROP
+policy_out: ACCEPT
+dhcp: 1
+ndp: 1
+
+[RULES]
+IN SSH(ACCEPT)
+IN Ping(ACCEPT)
+IN ACCEPT -p udp -dport 41641 # Tailscale direct connections
+FW
+  if pvesh get /cluster/firewall/options --output-format json 2>/dev/null \
+       | python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("enable") else 1)' 2>/dev/null; then
+    success "VM firewall on: inbound SSH, ping and Tailscale only."
   else
-    warn "Could not set the root password. Set it yourself with: pct exec $CT_ID -- passwd"
+    warn "VM firewall rules written, but the datacenter firewall is off, so they do nothing yet."
+    warn "  Turn it on under Datacenter > Firewall > Options (check your host's own rules first)."
   fi
-  info "Waiting for network (DNS + outbound HTTPS to github.com)..."
-  # Test what bootstrap actually needs — name resolution and an outbound TCP
-  # connection — rather than ICMP, which some networks block and which proves
-  # nothing about DNS. bash's /dev/tcp needs no extra packages in the template.
-  local attempts=0
-  while ! pct exec "$CT_ID" -- bash -c 'getent hosts github.com >/dev/null && timeout 5 bash -c "exec 3<>/dev/tcp/github.com/443"' &>/dev/null; do
-    attempts=$(( attempts + 1 )); [[ $attempts -lt 30 ]] || error "Container failed to get network after 60s (check DNS '$CT_DNS', gateway, and the bridge '$CT_BRIDGE')."
-    sleep 2
+}
+
+# ── Guest agent helpers ─────────────────────────────────────────────────────
+# gexec [-i] [-t secs] -- cmd args... — run a command in the VM through the
+# QEMU guest agent; prints its output, returns its exit code. -i forwards this
+# script's stdin to it (how secrets get in: never as arguments or files on the host).
+gexec() {
+  local stdin=0 t=60 json
+  while [[ "${1:-}" != -- ]]; do
+    case $1 in -i) stdin=1 ;; -t) t=$2; shift ;; esac
+    shift
   done
-  success "Container is online."
+  shift
+  json=$(qm guest exec "$VM_ID" --timeout "$t" --pass-stdin "$stdin" -- "$@") || return 1
+  python3 -c '
+import json, sys
+d = json.loads(sys.stdin.read())
+sys.stdout.write(d.get("out-data", ""))
+sys.stderr.write(d.get("err-data", ""))
+sys.exit(d.get("exitcode", 1) if d.get("exited") else 124)' <<<"$json"
 }
 
-# ── Bootstrap: clone claudebox into the box, record config, run converge ────
-bootstrap_container() {
-  info "Bootstrapping container (installing git + cloning claudebox @ $BRANCH)..."
-  pct exec "$CT_ID" -- bash -c "export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq git ca-certificates" \
-    || error "Failed to install git in the container."
-  pct exec "$CT_ID" -- rm -rf "$CHECKOUT"
-  pct exec "$CT_ID" -- git clone --depth 1 --branch "$BRANCH" "$REPO" "$CHECKOUT" \
-    || error "Failed to clone $REPO ($BRANCH) into the container."
-  pct exec "$CT_ID" -- mkdir -p /etc/claudebox
-  # Values go in as arguments, never spliced into the command string.
-  pct exec "$CT_ID" -- bash -c 'printf "REPO=%s\nBRANCH=%s\nCHECKOUT=%s\n" "$1" "$2" "$3" > /etc/claudebox/install.conf' _ "$REPO" "$BRANCH" "$CHECKOUT"
+wait_for_agent() {
+  local tries=0
+  info "Waiting for first boot (cloud-init installs the guest agent; a few minutes)..."
+  until qm guest cmd "$VM_ID" ping &>/dev/null; do
+    tries=$(( tries + 1 ))
+    (( tries < 120 )) || error "The VM's guest agent did not come up within 10 minutes.
+        Look at the boot on the VM's console: qm terminal $VM_ID (Ctrl-O to leave)"
+    sleep 5
+  done
+  gexec -t 900 -- cloud-init status --wait >/dev/null || warn "cloud-init reported a problem; continuing."
+  success "VM is up."
+}
 
-  info "Running converge (this takes a few minutes)..."
-  pct exec "$CT_ID" -- "$CHECKOUT/guest/converge.sh" \
-    || warn "Converge reported errors; check output above and run 'claudebox-doctor' in the box."
+# guest_ip — the VM's first LAN IPv4 address, from the guest agent.
+guest_ip() {
+  qm guest cmd "$VM_ID" network-get-interfaces 2>/dev/null | python3 -c '
+import json, sys
+for i in json.load(sys.stdin):
+    if i.get("name", "").startswith(("lo", "docker", "br-", "veth", "tailscale")):
+        continue
+    for a in i.get("ip-addresses", []):
+        if a.get("ip-address-type") == "ipv4" and not a["ip-address"].startswith("169.254."):
+            print(a["ip-address"]); sys.exit()' 2>/dev/null || true
+}
+
+# ── Bootstrap: secrets in over stdin, clone claudebox, run converge ─────────
+bootstrap_vm() {
+  info "Setting the root password (console only)..."
+  printf 'root:%s\n' "$VM_PASSWORD" | gexec -i -- chpasswd >/dev/null \
+    || warn "Could not set the root password. Set it on the console: qm terminal $VM_ID"
+  gexec -- install -d -m 0700 /etc/claudebox >/dev/null
+  if [[ -n "$VM_TSKEY" ]]; then
+    printf '%s' "$VM_TSKEY" | gexec -i -- sh -c 'umask 077; cat > /etc/claudebox/tailscale-authkey' >/dev/null \
+      || warn "Could not hand over the Tailscale key; run 'tailscale up' in the box."
+  fi
+
+  info "Cloning claudebox @ $BRANCH into the VM..."
+  gexec -t 300 -- rm -rf "$CHECKOUT" >/dev/null
+  gexec -t 300 -- git clone --depth 1 --branch "$BRANCH" "$REPO" "$CHECKOUT" >/dev/null \
+    || error "Failed to clone $REPO ($BRANCH) into the VM."
+  gexec -- sh -c 'printf "REPO=%s\nBRANCH=%s\nCHECKOUT=%s\n" "$1" "$2" "$3" > /etc/claudebox/install.conf' _ \
+    "$REPO" "$BRANCH" "$CHECKOUT" >/dev/null
+
+  # converge takes several minutes, longer than a guest-agent call should wait:
+  # run it as a transient unit and follow its log.
+  info "Running converge (this takes a while; its log follows)..."
+  gexec -- systemd-run --unit=claudebox-bootstrap --setenv=HOME=/root --setenv=LANG=C.UTF-8 --property=StandardOutput=append:/var/log/claudebox-bootstrap.log \
+    --property=StandardError=append:/var/log/claudebox-bootstrap.log "$CHECKOUT/guest/converge.sh" >/dev/null \
+    || error "Could not start converge in the VM."
+  local seen=0 state out n
+  while :; do
+    sleep 10
+    out=$(gexec -- sh -c 'tail -n +"$1" /var/log/claudebox-bootstrap.log' _ "$(( seen + 1 ))" 2>/dev/null) || out=""
+    if [[ -n "$out" ]]; then
+      n=$(printf '%s' "$out" | grep -c '' || true)
+      seen=$(( seen + n ))
+      printf '%s\n' "$out" | sed 's/^/    /'
+    fi
+    state=$(gexec -- systemctl is-active claudebox-bootstrap 2>/dev/null || true)
+    case $state in
+      active*|activating*) ;;
+      failed*) warn "Converge reported errors; see /var/log/claudebox-bootstrap.log in the box and run 'claudebox-doctor'."; break ;;
+      *) success "Converge finished."; break ;;
+    esac
+  done
+
+  if [[ "$VM_RC" == y ]]; then
+    gexec -- systemctl enable claude-remote-control >/dev/null 2>&1 \
+      && success "Remote Control enabled; it starts once you run 'claude auth login' in the box." \
+      || warn "Could not enable Remote Control; run 'systemctl enable --now claude-remote-control' in the box."
+  fi
 }
 
 # ── Write Proxmox Notes ─────────────────────────────────────────────────────
 write_notes() {
-  local ct_ip
-  ct_ip=$(pct exec "$CT_ID" -- hostname -I 2>/dev/null | awk '{print $1}') || ct_ip=""
-  ct_ip="${ct_ip:-<container-ip>}"
-
   local notes
   notes=$(cat <<'EOF'
-# 🤖 Claude Code Container
+# 🤖 claudebox (Claude Code VM)
 
-**SSH (key only):** `ssh root@__IP__`   |   **Console:** `pct enter __CTID__`
-**Phone:** `claude auth login`, then `systemctl enable --now claude-remote-control`, then open the Claude app
+**SSH (key only):** `ssh root@__IP__`, or over Tailscale: `ssh root@__HOST__`
+**Console:** Proxmox console or `qm terminal __ID__` (root password)
 
-## Start Claude Code
-Log in, then run `claude` (the shell auto-cd's to `/project`).
+## Phone (Remote Control)
+In the box: `claude auth login`, then `systemctl enable --now claude-remote-control`.
+Open the Claude app: the session is named `__HOST__`. Renew the login monthly.
 
 ## Update & health
-- **Self-updates nightly** from the `claudebox` repo (stable branch): pulls the
-  latest deploy logic, re-applies it, refreshes packages, runs a health check.
-- `claudebox-update` — force a full update pass now. Log: `/var/log/claudebox-update.log`
-- `claudebox-doctor` — run the health check on its own
-- Auto-runs daily at 4 AM, container time. (Delete `/etc/cron.d/claudebox` to disable.)
-
-## Service & config
-- `systemctl status claude-remote-control` — Remote Control (off until you enable it)
-- Permissions: **auto mode** + secret deny-floor — `/root/.claude/settings.json`
-- Deploy source of truth: `/opt/claudebox` (git checkout)
+- Self-updates nightly at 4 AM from the claudebox repo (stable branch), and
+  applies Ubuntu security updates daily.
+- `claudebox-update` — full update now. Log: `/var/log/claudebox-update.log`
+- `claudebox-doctor` — health check
 
 ---
-_IP above is the address at deploy time; on DHCP it may change (check with `pct exec __CTID__ -- hostname -I`)._
+_IP above is the address at deploy time; on DHCP it may change._
 EOF
 )
-  notes=${notes//__IP__/$ct_ip}
-  notes=${notes//__CTID__/$CT_ID}
-  if pct set "$CT_ID" --description "$notes" >/dev/null 2>&1; then
-    success "Wrote container notes to the Proxmox UI."
+  notes=${notes//__IP__/${VM_ADDR:-<vm-ip>}}
+  notes=${notes//__HOST__/$VM_HOSTNAME}
+  notes=${notes//__ID__/$VM_ID}
+  if qm set "$VM_ID" --description "$notes" >/dev/null 2>&1; then
+    success "Wrote VM notes to the Proxmox UI."
   else
-    warn "Could not set container notes (non-fatal)."
+    warn "Could not set VM notes (non-fatal)."
   fi
 }
 
-# ── Print Summary ─────────────────────────────────────────────────────────
+# ── Print Summary ───────────────────────────────────────────────────────────
 print_summary() {
-  local ct_ip
-  ct_ip=$(pct exec "$CT_ID" -- hostname -I 2>/dev/null | awk '{print $1}') || ct_ip=""
   echo ""
   echo -e "${GREEN}${BOLD}╔══════════════════════════════════════════════════╗${NC}"
-  echo -e "${GREEN}${BOLD}║              Claude Code LXC Ready!               ║${NC}"
+  echo -e "${GREEN}${BOLD}║                claudebox is ready                ║${NC}"
   echo -e "${GREEN}${BOLD}╚══════════════════════════════════════════════════╝${NC}"
   echo ""
-  echo -e "  ${BOLD}Container:${NC} $CT_ID ($CT_HOSTNAME)"
-  echo -e "  ${BOLD}IP:${NC}        ${ct_ip:-pending (DHCP)}"
-  echo -e "  ${BOLD}Resources:${NC} ${CT_CORES} CPU / $(( CT_RAM / 1024 )) GB RAM / ${CT_DISK} GB disk"
+  echo -e "  ${BOLD}VM:${NC}        $VM_ID ($VM_HOSTNAME)"
+  echo -e "  ${BOLD}IP:${NC}        ${VM_ADDR:-unknown, see the Summary page of the VM}"
+  echo -e "  ${BOLD}Resources:${NC} ${VM_CORES} CPU / $(( VM_RAM / 1024 )) GB RAM / ${VM_DISK} GB disk"
   echo ""
-  echo -e "  ${BOLD}Connect:${NC}"
-  echo -e "    Console: ${CYAN}pct enter $CT_ID${NC}"
-  [[ -n "${ct_ip:-}" ]] && echo -e "    SSH:     ${CYAN}ssh root@${ct_ip}${NC}"
-  echo -e "    Phone:   ${CYAN}claude auth login${NC}, then ${CYAN}systemctl enable --now claude-remote-control${NC} (in the box)"
+  echo -e "  ${BOLD}Next:${NC}"
+  echo -e "    1. SSH in:            ${CYAN}ssh root@${VM_ADDR:-<vm-ip>}${NC}"
+  echo -e "    2. Log in to Claude:  ${CYAN}claude auth login${NC}"
+  if [[ "$VM_RC" == y ]]; then
+    echo -e "    3. Start Remote Control: ${CYAN}systemctl start claude-remote-control${NC}, then open the Claude app"
+  else
+    echo -e "    3. For your phone:    ${CYAN}systemctl enable --now claude-remote-control${NC}"
+  fi
+  [[ -n "$VM_TSKEY" ]] || echo -e "    4. Remote SSH:        ${CYAN}tailscale up${NC} (once)"
   echo ""
-  echo -e "  ${BOLD}Start Claude Code:${NC} ${CYAN}claude${NC}  (shell auto-cd's to /project)"
-  echo -e "  ${BOLD}Permissions:${NC} Auto mode (classifier-guarded) + deny floor for secrets"
-  echo -e "  ${BOLD}Updates:${NC}     Self-updates nightly from ${BRANCH}. Force now: ${CYAN}claudebox-update${NC}"
-  echo -e "  ${BOLD}Health:${NC}      ${CYAN}claudebox-doctor${NC}"
+  echo -e "  ${BOLD}Updates:${NC} nightly from ${BRANCH}. Now: ${CYAN}claudebox-update${NC}   Health: ${CYAN}claudebox-doctor${NC}"
   echo ""
 }
 
-# ── Main ──────────────────────────────────────────────────────────────────
+# ── Main ────────────────────────────────────────────────────────────────────
 main() {
   [[ "${1:-}" == --plain ]] && CLAUDEBOX_TUI=0
   header
   preflight
   get_config
-  get_template
-  create_container
-  start_container
-  bootstrap_container
+  get_image
+  write_userdata
+  create_vm
+  write_firewall
+  info "Starting VM $VM_ID..."
+  qm start "$VM_ID"
+  wait_for_agent
+  bootstrap_vm
+  VM_ADDR=$(guest_ip)
   write_notes
   print_summary
 }

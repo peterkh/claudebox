@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# claudebox-doctor - health check for the Claude Code container.
+# claudebox-doctor - health check for the Claude Code box.
 # Exit 0 = healthy, non-zero = one or more checks failed.
 LOG_TAG="[doctor]"
 rc=0
 check() { if eval "$2" >/dev/null 2>&1; then echo "  OK   $1"; else echo "  FAIL $1"; rc=1; fi; }
 # note() is informational only — it never fails the health check. Used for
-# user-actionable states (like "not logged in yet") that aren't container faults.
+# user-actionable states (like "not logged in yet") that aren't faults in the box.
 note()  { if eval "$2" >/dev/null 2>&1; then echo "  OK   $1"; else echo "  WARN $1"; fi; }
 
 echo "$LOG_TAG $(date '+%Y-%m-%d %H:%M:%S %Z')"
@@ -68,6 +68,9 @@ fi
 # No web UI any more: a leftover CloudCLI would be a root terminal on the LAN.
 check "no CloudCLI web UI running"  "! systemctl is-active --quiet cloudcli && ! ss -ltn | grep -q ':3001 '"
 check "unattended security upgrades on" "grep -q 'Unattended-Upgrade \"1\"' /etc/apt/apt.conf.d/20auto-upgrades"
+if systemd-detect-virt --vm --quiet 2>/dev/null; then
+  check "QEMU guest agent running" "systemctl is-active --quiet qemu-guest-agent"
+fi
 check "docker daemon running"       "systemctl is-active --quiet docker"
 note  "claudebox checkout present"  "test -d /opt/claudebox/.git"
 # Parse df once; an unreadable df is a "can't tell", not a failed box.

@@ -1,7 +1,7 @@
 # Claude Code Workspace
 
 ## Environment
-- **OS**: Ubuntu 26.04 LXC container on Proxmox
+- **OS**: Ubuntu 26.04 VM on Proxmox
 - **Working directory**: /project
 - **Timezone**: America/New_York by default (change it with `timedatectl set-timezone`)
 - **User**: root
@@ -48,7 +48,6 @@ it from an interactive shell.
 Docker compose files should go in /docker/<service-name>/docker-compose.yml.
 Container images are never updated automatically. Pin image tags, and update
 deliberately with `docker compose pull && docker compose up -d`.
-All Docker containers in this LXC need `security_opt: [apparmor=unconfined]`.
 
 ## Conventions
 - Prefer creating files over printing long code blocks

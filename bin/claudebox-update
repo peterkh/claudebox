@@ -46,7 +46,7 @@ BRANCH="$(conf_get "$CONF" BRANCH)";     BRANCH="${BRANCH:-stable}"
 REPO="$(conf_get "$CONF" REPO)";         REPO="${REPO:-https://github.com/peterkh/claudebox.git}"
 
 # --- 1. claudebox itself: pull latest, then run the fresh converge. --------------
-# The converge is the single source of truth for in-container config; re-running
+# The converge is the single source of truth for in-box config; re-running
 # it lays down the newest settings/units/skills/tooling (managed files) while
 # leaving user state (creds, /project files) untouched.
 echo ">>> [1/5] claudebox self-update (branch: $BRANCH)..."

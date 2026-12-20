@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # ============================================================================
-# claudebox converge - idempotent in-container setup.
+# claudebox converge - idempotent in-box setup.
 #
-# Runs INSIDE the LXC as root. Invoked once at deploy time by install.sh, and
+# Runs INSIDE the box (a VM; older boxes are LXCs) as root. Invoked once at deploy time by install.sh, and
 # again on every nightly claudebox-update. Re-running is safe: it refreshes
 # MANAGED config (settings, systemd unit, skills, update tooling) and installs
 # anything missing, while never touching USER STATE:
@@ -14,10 +14,11 @@
 # ============================================================================
 set -uo pipefail
 export DEBIAN_FRONTEND=noninteractive
-# When install.sh is run on the Proxmox host via sudo, `pct exec` carries the
-# host's SUDO_* variables into the container. Tools here (notably Claude Code's
-# installer) then think they were run via sudo by a non-root user. We are root
-# inside the container on purpose, so drop them (issue #8).
+# Run via sudo, or on an older LXC box via the host's `pct exec`, the SUDO_*
+# variables leak in. Tools here (notably Claude Code's installer) then think they
+# were run via sudo by a non-root user. We are root on purpose, so drop them.
+# HOME too: a systemd-run unit (the installer's bootstrap) has none set.
+export HOME="${HOME:-/root}"
 unset SUDO_USER SUDO_UID SUDO_GID SUDO_COMMAND
 export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
 
@@ -103,6 +104,12 @@ apt_get install -y -qq \
   rsync sqlite3 \
   postgresql-client redis-tools \
   || warn "some base packages failed to install"
+
+# ── QEMU guest agent (VMs): how the installer and Proxmox talk to the box ───
+if systemd-detect-virt --vm --quiet 2>/dev/null; then
+  dpkg -s qemu-guest-agent >/dev/null 2>&1 || apt_get install -y -qq qemu-guest-agent || warn "qemu-guest-agent install failed"
+  systemctl enable --now qemu-guest-agent >/dev/null 2>&1 || true
+fi
 
 # ── Daily security patches, independent of claudebox-update ─────────────────
 # The nightly update also upgrades everything, but if it breaks (or is turned

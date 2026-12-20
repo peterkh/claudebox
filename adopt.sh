@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # ============================================================================
-# claudebox adopt - retrofit an EXISTING container into the self-updating fleet.
+# claudebox adopt - retrofit an EXISTING box (LXC or VM) into the self-updating fleet.
 #
 # For a box that was created by the old agentic.sh (or by hand) and is now
 # "frozen" — it has Claude Code but no nightly self-update, so improvements to
-# the deployer never reach it. Run this INSIDE that container as root:
+# the deployer never reach it. Run this INSIDE that box as root:
 #
 #   bash <(curl -fsSL https://raw.githubusercontent.com/peterkh/claudebox/stable/adopt.sh)
 #
-# It does NOT recreate the container and does NOT touch your work. It only wires
+# It does NOT recreate the box and does NOT touch your work. It only wires
 # the box into the fleet, then hands off to the normal idempotent converge:
 #   1. clone this repo into /opt/claudebox
 #   2. record /etc/claudebox/install.conf (REPO / BRANCH / CHECKOUT)
@@ -28,7 +28,7 @@ CHECKOUT=/opt/claudebox
 say() { echo ">>> $*"; }
 
 # ── Preflight ───────────────────────────────────────────────────────────────
-[ "$(id -u)" = 0 ] || { echo "adopt must run as root (inside the container)." >&2; exit 1; }
+[ "$(id -u)" = 0 ] || { echo "adopt must run as root (inside the box)." >&2; exit 1; }
 if [ ! -f /etc/os-release ] || ! grep -qi ubuntu /etc/os-release; then
   echo "[WARN] this doesn't look like an Ubuntu box; converge targets Ubuntu. Continuing anyway." >&2
 fi
