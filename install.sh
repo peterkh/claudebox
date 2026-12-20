@@ -763,7 +763,7 @@ ask_config() {
 get_template() {
   info "Checking for template: $TEMPLATE"
   local store="${TEMPLATE_STORAGE:-local}"
-  if ! pveam list "$store" 2>/dev/null | grep -qF "$TEMPLATE"; then
+  if ! grep -qF "$TEMPLATE" <<<"$(pveam list "$store" 2>/dev/null)"; then
     info "Downloading $TEMPLATE to storage '$store' ..."
     pveam download "$store" "$TEMPLATE" || error "Failed to download template '$TEMPLATE'.
         Check what the catalog offers with:

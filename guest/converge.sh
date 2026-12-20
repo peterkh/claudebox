@@ -70,7 +70,7 @@ if [ ! -f /etc/claudebox/timezone-set ]; then
 fi
 
 # ── Locale ──────────────────────────────────────────────────────────────────
-if ! locale -a 2>/dev/null | grep -qi 'en_US.utf8'; then
+if ! grep -qi 'en_US.utf8' <<<"$(locale -a 2>/dev/null)"; then
   log "Generating en_US.UTF-8 locale"
   apt_get update -qq
   apt_get install -y -qq locales
@@ -247,7 +247,7 @@ installed_plugins="$("$CLAUDE_BIN" plugin list --json 2>/dev/null \
   || "$CLAUDE_BIN" plugin list 2>/dev/null || true)"
 install_plugin() {  # install_plugin <name> <marketplace>
   local ref="$1@$2"
-  echo "$installed_plugins" | grep -qxF "$ref" || echo "$installed_plugins" | grep -qF " $ref" \
+  grep -qxF "$ref" <<<"$installed_plugins" || grep -qF " $ref" <<<"$installed_plugins" \
     && { echo "    $ref already installed"; return 0; }
   # --yes: a plugin with a marketplace-declared install command would otherwise
   # wait on a y/n prompt that a cron run can never answer. No-op for
@@ -283,7 +283,7 @@ done
 # doesn't show two of each. Uninstalling also drops their enabledPlugins entries.
 # Idempotent no-op once a box is clean.
 for p in code-review commit-commands frontend-design security-guidance; do
-  if echo "$installed_plugins" | grep -qF "${p}@claude-code-plugins"; then
+  if grep -qF "${p}@claude-code-plugins" <<<"$installed_plugins"; then
     "$CLAUDE_BIN" plugin uninstall "${p}@claude-code-plugins" >/dev/null 2>&1 \
       && echo "    removed legacy ${p}@claude-code-plugins" || true
   fi
@@ -322,7 +322,7 @@ if git clone --depth 1 --filter=blob:none --sparse https://github.com/anthropics
    && [ -f "$SKILLS_TMP/skills/skills/webapp-testing/SKILL.md" ]; then
   mkdir -p /root/.claude/skills
   rm -rf /root/.claude/skills/webapp-testing
-  cp -r "$SKILLS_TMP/skills/skills/webapp-testing" /root/.claude/skills/webapp-testing
+  cp -R "$SKILLS_TMP/skills/skills/webapp-testing" /root/.claude/skills/webapp-testing
 else
   warn "could not fetch webapp-testing skill (offline?); leaving existing copy"
 fi
